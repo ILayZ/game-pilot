@@ -3,6 +3,7 @@
 Для людей и ИИ-помощников. Что это за бот, написано в [README](README.md), текущее состояние и план в [docs/NOTES.md](docs/NOTES.md).
 
 ## Порядок
+- Какую задачу брать и поправки к описаниям: [docs/TASKS.md](docs/TASKS.md). Читать до начала работы.
 - `main` должен проходить тесты. Своя работа идёт в ветке, потом pull request.
 - Перед отправкой: `python -m unittest discover -s tests -t .`
 - Те же тесты GitHub сам запускает на каждый pull request (Windows, Python 3.11). Красный не сливаем.
