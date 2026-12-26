@@ -73,6 +73,16 @@ class SessionCleanup(unittest.TestCase):
         self.assertEqual([call.args[1] for call in self.join_route.call_args_list],
                          [None, history, None])
 
+    def test_game_over_starts_a_new_history(self):
+        def die(session):
+            session.follower = Mock(history=object())
+            session.state = Mock(view=Mock(scene=play.Scene.GAMEOVER))
+            return True
+
+        with patch.object(play.Session, "step", die):
+            self.run_loop([True, True, True])
+        self.assertEqual([call.args[1] for call in self.join_route.call_args_list], [None, None])
+
     def test_focus_loss(self):
         self.window.focused.side_effect = [True, False]
         self.run_loop([True])

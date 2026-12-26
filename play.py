@@ -6,7 +6,9 @@
     python play.py --control --now --objective "..."   # игра стоит на паузе: снять, играть, снова пауза
     python play.py --control --turn-test   # один оборот на 360 градусов, чтобы подобрать --counts-per-degree
 
-F8 в окне игры: старт и пауза. F9: выход. Потеря фокуса ставит на паузу. Время работы ограничено.
+F8 в окне игры: старт и пауза. F9: выход. Потеря фокуса ставит на паузу.
+После паузы бот помнит, какие кнопки маршрута нажал: если начали попытку заново, перезапустите play.py.
+Время работы ограничено.
 Кадры окна игры уходят в Gemini: закройте уведомления поверх игры.
 """
 import argparse, ctypes, json, os, queue, threading, time
@@ -78,6 +80,11 @@ class Session:
             self.hands.release()
         finally:
             self._close_eyes()
+
+    def history(self):
+        """Что передать следующей сессии. Попытка кончилась: ничего."""
+        over = self.state.view is not None and self.state.view.scene is Scene.GAMEOVER
+        return None if self.finished or over or not self.follower else self.follower.history
 
     def _join_route(self, image, history):
         """Найти себя на маршруте и идти по нему."""
@@ -332,7 +339,7 @@ def main():
                     turn_test(hands)
                     break
                 if session:
-                    history = session.follower.history if session.follower else None
+                    history = session.history()
                     session.close()
                     session = None
                 else:
@@ -346,8 +353,7 @@ def main():
                 log("pause", reason=session.finished or "окно игры не впереди или время вышло")
                 if a.now:
                     break
-                if not session.finished and session.follower:
-                    history = session.follower.history
+                history = session.history()
                 session.close()
                 session = None
             time.sleep(max(0.005, TICK - (time.monotonic() - start)))

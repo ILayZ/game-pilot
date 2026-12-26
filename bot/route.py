@@ -273,13 +273,13 @@ class Follower:
         self.tap_from = node
         h = self.history
         h.skipped.update(i for i in range(node) if h.needs_input(i) and i not in h.pending)
-        self.blind_tap = None
 
     def _press(self, i, now):
         h = self.history
         h.pending.add(i)
         h.skipped.discard(i)
         h.held.discard(i)
+        self.tap_from = min(self.tap_from, i)       # прервут повтор: вернёмся к этой же кнопке
         self.key_node, self.key = i, self.route.nodes[i].tap
         self.key_until = now + self.press.get(self.key, 0.1)
         return Command(frozenset({self.key}))

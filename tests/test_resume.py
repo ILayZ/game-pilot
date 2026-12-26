@@ -65,3 +65,24 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(Follower(r, start=0, history=f.history).next_tap(), 35)
         self.assertEqual(Follower(r, start=0).next_tap(), 5)
         self.assertEqual(Follower(route(), start=0, history=f.history).next_tap(), 5)
+
+    def test_blind_press_is_repeated_when_the_hint_appears_after_search(self):
+        r = route()
+        r.matcher.prompted = lambda *_: True
+        r.drift = lambda _: None
+        f = Follower(r, {"e": .1}, start=5)
+        f._press(5, 0)
+        f._finish_hold(.2)
+        f.blind_tap, f.search = 5, 1
+        r.locate.return_value = SimpleNamespace(node=4, error=0)
+        f.step(GRAY, .3)
+        r.locate.return_value = None
+        self.assertIn("e", f.step(GRAY, .35).hold)
+
+    def test_interrupted_repeat_is_still_the_next_key(self):
+        f = Follower(route(), {"e": .4}, start=5)
+        f._press(5, 0)
+        f._finish_hold(.5)
+        f._press(5, 1)
+        self.assertTrue(f.flee(1.1))
+        self.assertEqual(f.next_tap(), 5)
