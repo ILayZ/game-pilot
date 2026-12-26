@@ -12,3 +12,8 @@ det/*
 .venv*/
 __pycache__/
 .env
+
+# личные заметки и разметка чужих записей
+HANDOFF.md
+labels.csv
+scenes/
