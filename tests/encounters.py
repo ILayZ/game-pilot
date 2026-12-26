@@ -54,7 +54,9 @@ CASES = {
     "monty": [Frame(0, enemy("monty", 42)), Frame(50, enemy("monty", 25), "escape", "as"),
               Frame(100, enemy("monty", 12), "escape", "as")],
     "guard": [Frame(0, enemy("guard")), Frame(50, enemy("guard", -10))],
-    "stale": [Frame(0), Frame(50, enemy(), age=700)],
+    # Более свежего результата до них нет: отклонить можно только по возрасту.
+    "stale": [Frame(0, enemy(), age=650), Frame(50, enemy(), age=700)],
+    "late": [Frame(0, enemy(), "escape", "s", age=500)],
     "occlusion": [Frame(0, enemy(), "escape", "s"), Frame(50, (), "escape", "s"),
                   Frame(100, enemy(), "escape", "s")],
     "outage": [Frame(0), Frame(50, outage=True), Frame(100, enemy())],
