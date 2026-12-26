@@ -114,7 +114,7 @@ class Session:
         elif at > self.told and now - at < 0.6:
             self.told = at
             enemy = chaser(enemies, self.profile.chasers)
-            if enemy and self.follower.flee(now):
+            if enemy and self.follower.flee(now, enemy.angle):
                 self.log("flee", name=enemy.name, sure=round(enemy.sure, 2), angle=round(enemy.angle), height=round(enemy.height, 2),
                          place=round(self.follower.place, 1), late=round(now - at, 2), frame=self._save(image) if self.frames else None)
 
