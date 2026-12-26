@@ -60,6 +60,19 @@ class SessionCleanup(unittest.TestCase):
         self.run_loop([True, False], minutes=-1)
         self.assert_stopped(2)
 
+    def test_f8_transfers_only_the_current_attempt_history(self):
+        history = object()
+
+        def move(session):
+            session.follower = Mock(history=history)
+            return True
+
+        with patch.object(play.Session, "step", move):
+            self.run_loop([True, True, True])
+            self.run_loop([True])
+        self.assertEqual([call.args[1] for call in self.join_route.call_args_list],
+                         [None, history, None])
+
     def test_focus_loss(self):
         self.window.focused.side_effect = [True, False]
         self.run_loop([True])
