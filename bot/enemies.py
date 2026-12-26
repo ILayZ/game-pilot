@@ -74,6 +74,8 @@ class Watcher:
         while not self._stop:
             self._wake.wait(0.5)
             self._wake.clear()
+            if self._stop:
+                return
             job, self._next = self._next, None
             if job:
                 try:
@@ -82,7 +84,8 @@ class Watcher:
                     self.error = repr(error)
                     return
 
-    def close(self):
+    def close(self) -> bool:
         self._stop = True
         self._wake.set()
         self._thread.join(2)
+        return not self._thread.is_alive()
