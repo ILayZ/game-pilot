@@ -17,3 +17,6 @@ __pycache__/
 HANDOFF.md
 labels.csv
 scenes/
+
+# Локальная очередь, аренда и доказательства Frello
+.frello/
