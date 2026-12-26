@@ -226,15 +226,30 @@ class Route:
         return max(found, key=lambda f: f.points * min(f.scale, 1 / f.scale) ** 2, default=None)    # похожих узлов много: тот, до которого дошли
 
 
+class InteractionHistory:
+    """История одной попытки. Полное удержание клавиши не доказывает успех в игре."""
+    def __init__(self, route):
+        self.route = route
+        self.pending = set()
+        self.skipped = set()
+        self.held = set()
+        self.confirmed = set()  # только при внешнем подтверждении (GP-02)
+
+    def needs_input(self, i):
+        return bool(self.route.nodes[i].tap) and i not in self.held and i not in self.confirmed
+
+
 class Follower:
     """step(кадр, время) -> Command. done: дошли, lost: место не узнаём."""
-    def __init__(self, route, press=None, start=None):
+    def __init__(self, route, press=None, start=None, history=None):
         self.route, self.press = route, press or {}
         self.span = SEARCH_SPAN if start is not None else len(route.nodes)
         lost, start = start is None, start or 0
         self.place, self.at, self.heading = float(start), None, route.nodes[start].heading   # heading: наша оценка в системе маршрута
         self.seen_at, self.fix, self.done, self.lost = None, None, False, False
-        self.tapped, self.key, self.key_until = -1, None, 0.0
+        self.history = history if history is not None and history.route is route else InteractionHistory(route)
+        self._join(start)
+        self.key, self.key_until = None, 0.0
         self.best, self.best_at = float(start), float("inf")
         self.key_node, self.off_route = None, False     # чьё нажатие держим; бежим, не зная места
         self.search, self.look_at, self.left = int(lost), 0.0, 0.0    # шагов поиска, когда смотреть, сколько довернуть
@@ -252,6 +267,30 @@ class Follower:
         self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
         self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране
 
+    def _join(self, node):
+        # Нижняя граница поиска кнопок меняется при привязке, но сама по себе
+        # ничего не говорит об успехе. При возвращении старые кнопки доступны.
+        self.tap_from = node
+        h = self.history
+        h.skipped.update(i for i in range(node) if h.needs_input(i) and i not in h.pending)
+        self.blind_tap = None
+
+    def _press(self, i, now):
+        h = self.history
+        h.pending.add(i)
+        h.skipped.discard(i)
+        h.held.discard(i)
+        self.key_node, self.key = i, self.route.nodes[i].tap
+        self.key_until = now + self.press.get(self.key, 0.1)
+        return Command(frozenset({self.key}))
+
+    def _finish_hold(self, now):
+        if self.key_node is not None and now >= self.key_until:
+            self.history.pending.discard(self.key_node)
+            self.history.held.add(self.key_node)
+            self.tap_from = self.key_node + 1
+            self.key_node = None
+
     def step(self, gray, now, delay=0.12) -> Command:
         nodes, dt = self.route.nodes, 0.0 if self.at is None else min(now - self.at, 0.3)
         self.at = now
@@ -262,6 +301,7 @@ class Follower:
         self.best_at = min(self.best_at, now)
         if now < self.key_until:
             return Command(frozenset({self.key}))
+        self._finish_hold(now)
         if self.search:
             return self._search(gray, now, dt)
         if self.fleeing:
@@ -312,10 +352,10 @@ class Follower:
             if self.place > self.blind_tap + TAP_NEAR:
                 self.blind_tap = None
             elif self.route.matcher.prompted(gray, node.image):
-                self.key_node = self.blind_tap
-                self.blind_tap, self.key = None, node.tap
-                self.key_until = self.seen_at = self.best_at = now + self.press.get(self.key, 0.1)
-                return Command(frozenset({self.key}))
+                retry, self.blind_tap = self.blind_tap, None
+                command = self._press(retry, now)
+                self.seen_at = self.best_at = self.key_until
+                return command
         if tap < len(nodes) and self.place >= tap - TAP_NEAR and self.route.matcher.prompts(nodes[tap].image):
             command = self._reach(gray, now, dt, tap)
             if command:
@@ -340,13 +380,8 @@ class Follower:
             if abs(nodes[i].heading - nodes[i - 1].heading) > SHARP and (there or abs(nodes[i].heading - self.heading) < SHARP):
                 self.floor = i
         index = int(self.place)
-        for i in range(self.tapped + 1, index + 1):
-            if nodes[i].tap:
-                self.key_node = i
-                self.tapped, self.key = i, nodes[i].tap
-                self.key_until = now + self.press.get(self.key, 0.1)
-                return Command(frozenset({self.key}))
-        self.tapped = max(self.tapped, index)
+        if tap <= index:
+            return self._press(tap, now)
         blind = self._blind(index)       # в темноте узнавать нечего: идём по памяти
         if now - self.seen_at > SEARCH_AFTER * (4 if blind else 1):
             self.search, self.back = 1, now + BACK_OFF
@@ -375,8 +410,8 @@ class Follower:
         """Прерываем поиск и нажатие. Первые шаги делаем от врага, видимого сейчас."""
         if now < self.flee_until:
             return False
-        if now < self.key_until and self.key_node is not None:
-            self.tapped = self.key_node - 1
+        self._finish_hold(now)
+        if self.key_node is not None:
             self.blind_tap = None
         self.reach_node = -1        # вернёмся к кнопке: подсказку ждём заново
         self.key_until, self.key, self.key_node = 0.0, None, None
@@ -453,8 +488,8 @@ class Follower:
 
     def next_tap(self):
         """Ближайший узел с несделанным нажатием: дальше него место не продвигаем."""
-        nodes = self.route.nodes
-        return next((i for i in range(self.tapped + 1, len(nodes)) if nodes[i].tap), len(nodes))
+        h = self.history
+        return next((i for i in range(self.tap_from, len(self.route.nodes)) if h.needs_input(i)), len(self.route.nodes))
 
     def _reach(self, gray, now, dt, tap):
         """Подбираемся к кнопке, пока не появится подсказка. None: ещё идём обычным путём."""
@@ -467,10 +502,10 @@ class Follower:
         self.reach_node = tap
         if seen or now - self.reach_at > TAP_WAIT:
             self.blind_tap = None if seen else tap
-            self.key_node = tap
-            self.place, self.tapped, self.key = float(tap), tap, node.tap
-            self.key_until = self.seen_at = self.best_at = now + self.press.get(self.key, 0.1)
-            return Command(frozenset({self.key}))
+            self.place = float(tap)
+            command = self._press(tap, now)
+            self.seen_at = self.best_at = self.key_until
+            return command
         self.seen_at = self.best_at = now
         found = self.route.matcher.compare(self.route.now, node.features)
         found = found if found and found[0] >= ENOUGH else None
@@ -543,7 +578,7 @@ class Follower:
             self.place, self.heading = float(fix.node), self.route.nodes[fix.node].heading - fix.error
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
-            self.tapped = max(self.tapped, fix.node - 1)
+            self._join(fix.node)
             self.best, self.best_at = self.place, now
             return Command()
         self.search += 1
