@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [main, ci]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest      # бот работает только под Windows
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m compileall -q bot tests det runs play.py teach.py drive.py reload.py splice.py offline.py bench.py
+      - run: python -m unittest discover -s tests -t .

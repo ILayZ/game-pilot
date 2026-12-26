@@ -1,6 +1,6 @@
-numpy
-opencv-python
-pillow
-pywin32
-psutil
-scipy
+numpy==1.26.4
+opencv-python==4.8.1.78
+pillow==11.1.0
+pywin32==308
+psutil==5.9.8
+scipy==1.14.1
