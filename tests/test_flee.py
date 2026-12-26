@@ -29,10 +29,54 @@ class FleeTest(unittest.TestCase):
         f = follower()
         self.assertTrue(f.flee(0.0))
         commands = play(f, FLEE - .1)
-        self.assertEqual(commands[0].hold, frozenset())
+        self.assertEqual(commands[0].hold, {"s"})
         self.assertEqual(commands[-1].hold, RUN)
         self.assertAlmostEqual(abs(sum(c.turn for c in commands)), 180, delta=1)
         self.assertLess(f.place, 5)
+
+    def test_immediate_escape_at_start_and_mid_route(self):
+        for place in (0, 20):
+            for angle, side in ((-25, "d"), (0, "s"), (25, "a")):
+                with self.subTest(place=place, angle=angle):
+                    f = follower(place=place)
+                    f.at = None
+                    self.assertTrue(f.flee(0, angle))
+                    first = f.step(GRAY, 0)
+                    self.assertIn(side, first.hold)
+                    for i in range(1, 21):
+                        before = abs(f.heading)
+                        cmd = f.step(GRAY, i * .05)
+                        if before < 140:
+                            self.assertNotIn("w", cmd.hold)
+                        self.assertGreaterEqual(f.place, f.start)
+
+    def test_search_is_interrupted_even_if_route_heading_is_opposite(self):
+        f = follower()
+        f.search, f.left, f.heading = 3, 25, 180
+        self.assertTrue(f.flee(0))
+        self.assertFalse(f.search)
+        self.assertEqual(f.left, 0)
+        self.assertIn("s", f.step(GRAY, .05).hold)
+        commands = play(f, FLEE - .1, now=.05)
+        self.assertTrue(any("w" in c.hold for c in commands))
+        self.assertAlmostEqual(f.heading, 0)
+        self.assertEqual(f.place, 20)
+        self.assertFalse(commands[-1].hold)
+
+    def test_interrupted_key_stays_pending_through_recovery(self):
+        f = follower()
+        f.route.nodes[20] = Node(RUN, 0, "e")
+        f.route.matcher = SimpleNamespace(prompted=lambda *_: True)
+        f.press = {"e": .4}
+        self.assertIn("e", f._reach(GRAY, 0, .05, 20).hold)
+        self.assertTrue(f.flee(.1))
+        self.assertEqual(f.next_tap(), 20)
+        self.assertIn("s", f.step(GRAY, .1).hold)
+        f.step(GRAY, FLEE + CALM + .2)
+        f.route.locate = lambda *_: SimpleNamespace(node=18, error=0)
+        f.step(GRAY, FLEE + CALM + .3)
+        self.assertEqual(f.next_tap(), 20)
+        self.assertEqual(f.place, 18)
 
     def test_faces_the_enemy_while_waiting_then_searches(self):
         f = follower()
