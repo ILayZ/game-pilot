@@ -38,6 +38,19 @@ class SessionTest(unittest.TestCase):
                 self.session.step()
                 time.sleep(0.02)
 
+    def test_only_fresh_detections_start_directional_escape(self):
+        from bot.enemies import Enemy
+        enemy = Enemy("chica", .95, -25, .4, ())
+        session = self.session
+        session.eyes = mock.Mock(error=None, seen=(1., [enemy]))
+        session.follower = mock.Mock(place=20.0)
+        session._watch_enemies(self.window.image, 2.)
+        session.follower.flee.assert_not_called()
+        session.eyes.seen = (2., [enemy])
+        session._watch_enemies(self.window.image, 2.05)
+        session._watch_enemies(self.window.image, 2.10)
+        session.follower.flee.assert_called_once_with(2.05, -25)
+
     def test_near_threat_makes_it_run_and_focus_loss_releases(self):
         self.run_with(lambda at: Look(0.1, View(at, Scene.PLAY, Threat(Side.LEFT, True))), steps=25)
         self.assertEqual(self.asked, [(1152, 720)])   # один запрос за 4 с

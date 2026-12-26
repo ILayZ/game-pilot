@@ -45,6 +45,7 @@ REACH_BACK = 1.2       # с: у кнопки, а её не видно: пяти�
 LOOK, LOOK_STEP = (30, 55, -30, -55, 0), 0.6     # градусы от показанного курса, с на каждый взгляд
 SIDE_AHEAD = 5         # узлов: по кадру на столько вперёд судим, не снесло ли вбок
 SIDE_FROM, SIDE_TO = 5, 70    # градусы: меньше не поправляем, больше не верим
+BLIND_RUN = 0.6       # с: короткий рывок от врага, если обратный путь неизвестен
 FLEE, CALM = 4.5, 5.0    # с: от врага бежим назад по пути, потом стоим лицом к нему и ждём
 GAIN = 6.0             # доля ошибки курса, исправляемая за секунду
 
@@ -235,6 +236,7 @@ class Follower:
         self.seen_at, self.fix, self.done, self.lost = None, None, False, False
         self.tapped, self.key, self.key_until = -1, None, 0.0
         self.best, self.best_at = float(start), float("inf")
+        self.key_node, self.off_route = None, False     # чьё нажатие держим; бежим, не зная места
         self.search, self.look_at, self.left = int(lost), 0.0, 0.0    # шагов поиска, когда смотреть, сколько довернуть
         self.dark_node, self.dark_at = -1, 0.0    # у какого узла и с какого времени ждём темноты
         self.began, self.dodges, self.dodge_place, self.dodge, self.dodge_until = None, 0, 0.0, "a", 0.0
@@ -310,6 +312,7 @@ class Follower:
             if self.place > self.blind_tap + TAP_NEAR:
                 self.blind_tap = None
             elif self.route.matcher.prompted(gray, node.image):
+                self.key_node = self.blind_tap
                 self.blind_tap, self.key = None, node.tap
                 self.key_until = self.seen_at = self.best_at = now + self.press.get(self.key, 0.1)
                 return Command(frozenset({self.key}))
@@ -339,6 +342,7 @@ class Follower:
         index = int(self.place)
         for i in range(self.tapped + 1, index + 1):
             if nodes[i].tap:
+                self.key_node = i
                 self.tapped, self.key = i, nodes[i].tap
                 self.key_until = now + self.press.get(self.key, 0.1)
                 return Command(frozenset({self.key}))
@@ -367,10 +371,24 @@ class Follower:
             self.past = []
         return Command(hold, None, turn)
 
-    def flee(self, now):
-        """Впереди враг: бежать назад по пройденному пути. False: уже бежим или сейчас нельзя."""
-        if self.search or now < self.key_until or now < self.flee_until:
+    def flee(self, now, angle=0.0):
+        """Прерываем поиск и нажатие. Первые шаги делаем от врага, видимого сейчас."""
+        if now < self.flee_until:
             return False
+        if now < self.key_until and self.key_node is not None:
+            self.tapped = self.key_node - 1
+            self.blind_tap = None
+        self.reach_node = -1        # вернёмся к кнопке: подсказку ждём заново
+        self.key_until, self.key, self.key_node = 0.0, None, None
+        lost = self.fleeing and self.off_route       # с прошлого побега место ещё не узнали
+        self.off_route = lost or bool(self.search) or self.place <= self.start
+        self.blind_until = 0.0
+        self.search, self.left, self.back = 0, 0.0, 0.0
+        self.turns.clear()
+        # Во время поиска курс маршрута ненадёжен. Разворот отсчитываем от камеры.
+        self.escape_heading = self.heading + (180 if angle < 0 else -180)
+        self.escape_side = "d" if angle < 0 else "a" if angle > 0 else None
+        self.turning_away = True
         self.flee_until, self.fleeing = now + FLEE, True
         self.dodge_until = self.over_until = 0.0
         return True
@@ -381,6 +399,27 @@ class Follower:
         if now >= self.flee_until + CALM:           # тихо: узнаём, где мы, и идём дальше
             self.fleeing, self.search, self.look_at, self.back = False, 1, now, 0.0
             return Command()
+        if run and self.turning_away:
+            delta = self.escape_heading - self.heading
+            if abs(delta) >= 40:
+                limit = TURN_SPEED * dt
+                turn = max(-limit, min(limit, delta))
+                self.heading += turn
+                # Сначала пятимся, на четверти оборота уходим боком.
+                hold = {"s"} if abs(delta) > 120 else set()
+                if self.escape_side or not hold:
+                    hold.add(self.escape_side or ("d" if delta > 0 else "a"))
+                return Command(frozenset(hold), None, turn)
+            self.turning_away = False
+            self.blind_until = now + BLIND_RUN
+        if self.off_route:
+            # Не идём по устаревшему курсу и не меняем оценку места без привязки.
+            target = self.escape_heading + (0 if run else 180)
+            error = (target - self.heading + 180) % 360 - 180
+            limit = TURN_SPEED * dt
+            turn = max(-limit, min(limit, error))
+            self.heading += turn
+            return Command(frozenset({"w", "shift"}) if run and now < self.blind_until else frozenset(), None, turn)
         while run and self.place > self.start and "w" not in nodes[int(self.place)].hold:      # здесь только поворачивались
             self.place = max(float(self.start), self.place - 1)
         error = (nodes[int(self.place)].heading + (180 if run else 0) - self.heading + 180) % 360 - 180
@@ -428,6 +467,7 @@ class Follower:
         self.reach_node = tap
         if seen or now - self.reach_at > TAP_WAIT:
             self.blind_tap = None if seen else tap
+            self.key_node = tap
             self.place, self.tapped, self.key = float(tap), tap, node.tap
             self.key_until = self.seen_at = self.best_at = now + self.press.get(self.key, 0.1)
             return Command(frozenset({self.key}))
