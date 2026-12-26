@@ -78,6 +78,25 @@ class FleeTest(unittest.TestCase):
         self.assertEqual(f.next_tap(), 20)
         self.assertEqual(f.place, 18)
 
+    def test_second_threat_while_lost_does_not_trust_the_route(self):
+        f = follower()
+        f.search = 3
+        f.flee(0)
+        play(f, FLEE + 1)
+        self.assertTrue(f.flee(FLEE + 1))
+        commands = play(f, 2 * FLEE, now=FLEE + 1)
+        self.assertTrue(any("w" in c.hold for c in commands))
+        self.assertEqual(f.place, 20)
+
+    def test_interrupted_approach_starts_waiting_for_the_hint_again(self):
+        f = follower()
+        f.route.nodes[20] = Node(RUN, 0, "e")
+        f.route.now = None
+        f.route.matcher = SimpleNamespace(prompted=lambda *_: False, compare=lambda *_: None)
+        f._reach(GRAY, 0, .05, 20)
+        f.flee(1)
+        self.assertNotIn("e", f._reach(GRAY, FLEE + CALM + 2, .05, 20).hold)
+
     def test_faces_the_enemy_while_waiting_then_searches(self):
         f = follower()
         f.flee(0.0)

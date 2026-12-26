@@ -236,7 +236,7 @@ class Follower:
         self.seen_at, self.fix, self.done, self.lost = None, None, False, False
         self.tapped, self.key, self.key_until = -1, None, 0.0
         self.best, self.best_at = float(start), float("inf")
-        self.key_node = None
+        self.key_node, self.off_route = None, False     # чьё нажатие держим; бежим, не зная места
         self.search, self.look_at, self.left = int(lost), 0.0, 0.0    # шагов поиска, когда смотреть, сколько довернуть
         self.dark_node, self.dark_at = -1, 0.0    # у какого узла и с какого времени ждём темноты
         self.began, self.dodges, self.dodge_place, self.dodge, self.dodge_until = None, 0, 0.0, "a", 0.0
@@ -377,9 +377,11 @@ class Follower:
             return False
         if now < self.key_until and self.key_node is not None:
             self.tapped = self.key_node - 1
-            self.blind_tap, self.reach_node = None, -1
+            self.blind_tap = None
+        self.reach_node = -1        # вернёмся к кнопке: подсказку ждём заново
         self.key_until, self.key, self.key_node = 0.0, None, None
-        self.off_route = bool(self.search) or self.place <= self.start
+        lost = self.fleeing and self.off_route       # с прошлого побега место ещё не узнали
+        self.off_route = lost or bool(self.search) or self.place <= self.start
         self.blind_until = 0.0
         self.search, self.left, self.back = 0, 0.0, 0.0
         self.turns.clear()
