@@ -61,11 +61,23 @@ class Session:
         self.route, self.offline = route, offline      # offline: Gemini не спрашиваем совсем
         self.follower, self.noted = None, 0.0
         self.eyes, self.eyed, self.told = None, 0.0, float("-inf")
-        if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
-            self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
         if route:
             self._join_route(window.grab())
         self.slide_at, self.slide_key = float("-inf"), "d"
+        if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
+            self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
+
+    def _close_eyes(self):
+        eyes, self.eyes = self.eyes, None
+        if eyes is not None and not eyes.close():
+            self.log("eyes_close_timeout")
+
+    def close(self):
+        """Сначала отпускаем клавиши, даже если детектор ещё обрабатывает кадр."""
+        try:
+            self.hands.release()
+        finally:
+            self._close_eyes()
 
     def _join_route(self, image):
         """Найти себя на маршруте и идти по нему."""
@@ -110,7 +122,7 @@ class Session:
         at, enemies = self.eyes.seen
         if self.eyes.error:
             self.log("eyes_error", error=self.eyes.error)
-            self.eyes = None
+            self._close_eyes()
         elif at > self.told and now - at < 0.6:
             self.told = at
             enemy = chaser(enemies, self.profile.chasers)
@@ -314,7 +326,11 @@ def main():
                 if a.turn_test:
                     turn_test(hands)
                     break
-                session = None if session else Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline)
+                if session:
+                    session.close()
+                    session = None
+                else:
+                    session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline)
                 log("start" if session else "pause")
                 while ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000:
                     time.sleep(0.01)
@@ -323,10 +339,14 @@ def main():
                 log("pause", reason=session.finished or "окно игры не впереди или время вышло")
                 if a.now:
                     break
+                session.close()
                 session = None
             time.sleep(max(0.005, TICK - (time.monotonic() - start)))
     finally:
-        hands.release()
+        if session:
+            session.close()
+        else:
+            hands.release()
         view = session.state.view if session else None
         if a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
             if not profile.pause_template or not eyes.paused(window.grab()):
