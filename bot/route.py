@@ -1,0 +1,514 @@
+"""Маршрут «показал один раз, бот повторяет»: опорные кадры и сверка с ними через OpenCV, без сети.
+
+Папка маршрута: route.json (узлы по порядку) и NNNN.jpg (серые кадры 576x360).
+Узел: какие клавиши держали, куда смотрела камера (градусы от начала), что нажали.
+"""
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .motor import Command
+
+SIZE = (576, 360)
+STEP = 0.2             # с: между узлами показа
+AHEAD, BEHIND = 7, 3   # узлов вокруг ожидаемого места сверяем
+ENOUGH = 14            # столько согласованных точек: место узнано
+STALL = 1.5            # с: столько место может не продвигаться, потом назад не откатываем
+LOOKAHEAD = 2          # узлов: на какой кадр наводимся
+SEARCH_AFTER = 1.6     # с без узнавания: стоим и ищем себя, поворачиваясь (например, враг развернул камеру)
+SEARCH_STEP, SEARCH_WAIT, SEARCH_TURNS = 40, 0.3, 18   # градусы, с на картинку, шагов до сдачи
+BACK_OFF = 0.8         # с: перед поиском и после полного круга отходим назад (часто стоим вплотную к стене)
+SEARCH_SPAN = 14       # узлов в обе стороны
+TURN_SPEED = 300       # градусов в секунду
+BLACK = 8              # яркость: темнее этого не видно ничего
+BLACK_WAIT = 4.0       # с
+DARK = 3               # медиана яркости узла: показан в темноте
+LIT = 8                # медиана яркости экрана: точно не темно
+DARK_WAIT = 2.5        # с: показ идёт в темноту, а у нас ещё светло: столько идём дальше, не считая узлы
+SHARP = 15             # градусы: круче этого поворачиваем стоя
+STILL = 0.8            # с
+DODGE = (1, .4), (1, .8), (-1, 1.6), (-1, .8)   # застряли, хотя место узнаём: обходим препятствие вбок
+DODGE_NEAR = 5         # узлов: это то же препятствие
+SHORT = 0.85           # масштаб: мельче значит, что до узла ещё не дошли
+CLOSER = 0.06          # на столько (логарифм масштаба) вид приближается за один узел бега
+OVER = 0.04            # лишнего приближения (логарифм масштаба) у поворота: проскочили
+SHORT_WAIT = 2.0       # с: столько доходим, не считая узлы
+FEW = 250              # точек: меньше значит, что кадр тёмный
+PROMPT = 0.6           # сходство подсказки («Нажать E») с показанной: она на экране
+TAP_NEAR = 8           # узлов до нажатия: с этого места ждём подсказку
+TAP_WAIT = 8.0         # с: столько подбираемся к кнопке, потом жмём вслепую
+REACH_BACK = 1.2       # с: у кнопки, а её не видно: пятимся
+LOOK, LOOK_STEP = (30, 55, -30, -55, 0), 0.6     # градусы от показанного курса, с на каждый взгляд
+SIDE_AHEAD = 5         # узлов: по кадру на столько вперёд судим, не снесло ли вбок
+SIDE_FROM, SIDE_TO = 5, 70    # градусы: меньше не поправляем, больше не верим
+FLEE, CALM = 4.5, 5.0    # с: от врага бежим назад по пути, потом стоим лицом к нему и ждём
+GAIN = 6.0             # доля ошибки курса, исправляемая за секунду
+
+
+@dataclass
+class Node:
+    hold: frozenset
+    heading: float
+    tap: str | None = None
+    image: np.ndarray | None = None
+    features: tuple | None = None
+    side: float | None = None    # градусы: где от этого узла место узла SIDE_AHEAD дальше (0: прямо по взгляду)
+    after: float = 0.0     # с от начала маршрута: раньше не проходить (например, мимо идёт охранник)
+
+    @property
+    def dark(self):
+        return self.image is not None and float(np.median(self.image)) < DARK
+
+
+@dataclass(frozen=True)
+class Fix:
+    node: int
+    points: int
+    error: float       # градусы: на сколько повернуть вправо, чтобы смотреть как в узле
+    scale: float       # больше 1: мы ближе, чем был узел
+
+
+def small(image):
+    return cv2.cvtColor(cv2.resize(image, SIZE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+
+
+class Matcher:
+    def __init__(self, fov=90.0, ignore=(), messages=(), hint=None):
+        self.where = hint                        # доли кадра: где игра пишет подсказку к нажатию
+        self.sift, self.clahe = cv2.SIFT_create(500, contrastThreshold=0.015), cv2.createCLAHE(3.0, (8, 8))
+        self.keen = cv2.SIFT_create(1500, contrastThreshold=0.006)
+        self.match, self.focal = cv2.BFMatcher(cv2.NORM_L2), SIZE[0] / 2 / np.tan(np.radians(fov / 2))
+        self.mask = np.full(SIZE[::-1], 255, np.uint8)
+        for x0, y0, x1, y1 in ignore:            # доли кадра: руки, полоски, часы
+            self.mask[int(y0 * SIZE[1]):int(y1 * SIZE[1]), int(x0 * SIZE[0]):int(x1 * SIZE[0])] = 0
+
+        self.world = self.mask.copy()            # то же и без всплывающих надписей
+        for x0, y0, x1, y1 in messages:
+            self.world[int(y0 * SIZE[1]):int(y1 * SIZE[1]), int(x0 * SIZE[0]):int(x1 * SIZE[0])] = 0
+
+    def features(self, gray):
+        if np.percentile(gray[self.world > 0], 99.5) < BLACK:       # видна только надпись: узнавать нечего
+            return np.zeros((0, 2), np.float32), None
+        image = self.clahe.apply(gray)
+        points, descriptors = self.sift.detectAndCompute(image, self.mask)
+        if len(points) < FEW:                    # темно: берём и слабые приметы
+            points, descriptors = self.keen.detectAndCompute(image, self.mask)
+        return np.float32([p.pt for p in points]).reshape(-1, 2), descriptors
+
+    def _text(self, gray, margin=0):
+        x0, y0, x1, y1 = (int(v * SIZE[i % 2]) for i, v in enumerate(self.where))
+        area = gray[y0 - margin:y1 + margin, x0 - margin:x1 + margin]
+        return cv2.threshold(cv2.morphologyEx(area, cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8)), 70, 255, cv2.THRESH_TOZERO)[1]
+
+    def prompts(self, image):
+        """На кадре показа есть подсказка?"""
+        return self.where is not None and 0.02 < np.mean(self._text(image) > 0) < 0.4
+
+    def prompted(self, gray, image):
+        """Видна ли сейчас та же подсказка, что на кадре показа."""
+        text = self._text(gray, 4)
+        return text.any() and float(cv2.matchTemplate(text, self._text(image), cv2.TM_CCOEFF_NORMED).max()) > PROMPT
+
+    def pairs(self, now, node, least=8):
+        """Одинаковые точки: (на кадре узла, на нашем) или None."""
+        (p, d), (q, e) = now, node
+        if d is None or e is None or len(p) < 8 or len(q) < 8:
+            return None
+        pairs = [m[0] for m in self.match.knnMatch(e, d, k=2) if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+        if len(pairs) < least:
+            return None
+        return q[[m.queryIdx for m in pairs]], p[[m.trainIdx for m in pairs]]
+
+    def bearing(self, now, node):
+        """Где стояла камера узла: градусы вправо от нашего взгляда (по параллаксу) или None."""
+        found = self.pairs(now, node, 18)
+        if not found or np.median(np.linalg.norm(found[0] - found[1], axis=1)) < 5:    # почти то же место: направления нет
+            return None
+        a, b = found
+        k = np.array([[self.focal, 0, SIZE[0] / 2], [0, self.focal, SIZE[1] / 2], [0, 0, 1]])
+        essential, mask = cv2.findEssentialMat(a, b, k, method=cv2.RANSAC, prob=0.999, threshold=1.0)
+        if essential is None or essential.shape != (3, 3):
+            return None
+        good, _, t, _ = cv2.recoverPose(essential, a, b, k, mask=mask)
+        if good < 18 or abs(t[1, 0]) > 0.25:             # камера ходит по полу, вверх-вниз не бывает
+            return None
+        return float(np.degrees(np.arctan2(t[0, 0], t[2, 0])))
+
+    def compare(self, now, node):
+        """(точек, градусы, масштаб) или None."""
+        found = self.pairs(now, node)
+        if not found:
+            return None
+        a, b = found
+        # точки -> углы: поворот камеры становится сдвигом
+        ax, bx = (np.degrees(np.arctan((v[:, 0] - SIZE[0] / 2) / self.focal)) for v in (a, b))
+        moved, inliers = cv2.estimateAffinePartial2D(a, b, method=cv2.RANSAC, ransacReprojThreshold=6)
+        if moved is None:
+            return None
+        good = inliers.ravel().astype(bool)
+        scale = float(np.hypot(moved[0, 0], moved[1, 0]))
+        if good.sum() < 8 or not 0.4 < scale < 2.5 or abs(moved[1, 0]) > 0.25 * scale:
+            return None
+        return int(good.sum()), float(np.median(bx[good] - ax[good])), scale
+
+
+class Route:
+    def __init__(self, folder, matcher):
+        self.folder, self.matcher = Path(folder), matcher
+        self.nodes, cache, new = [], self.folder / "cache.npz", {}
+        dodges = self.folder / "dodges.json"
+        self.dodged = json.loads(dodges.read_text(encoding="utf-8")) if dodges.exists() else {}
+        try:
+            known = dict(np.load(cache))         # точки и стороны узлов: по содержимому кадра
+        except (OSError, ValueError):
+            known = {}
+        def remember(key, make):
+            new[key] = known[key] if key in known else make()
+            return new[key]
+        keys = []
+        for i, n in enumerate(json.loads((self.folder / "route.json").read_text(encoding="utf-8"))):
+            raw = np.fromfile(self.folder / f"{i:04d}.jpg", np.uint8)
+            keys.append(hashlib.md5(raw).hexdigest())
+            image = cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
+            made = []
+            def part(j):
+                made.extend(made or matcher.features(image))
+                return np.float32(made[j]) if made[j] is not None else np.zeros((0, 128), np.float32)
+            points, descriptors = remember(keys[-1] + "p", lambda: part(0)), remember(keys[-1] + "d", lambda: part(1))
+            self.nodes.append(Node(frozenset(n["hold"]), n["heading"], n.get("tap"), image, (points, descriptors if len(descriptors) else None), after=n.get("after", 0.0)))
+
+        for i, n in enumerate(self.nodes[:-SIDE_AHEAD]):
+            side = float(remember(f"{keys[i]}{keys[i + SIDE_AHEAD]}", lambda: np.float32(
+                np.nan if (b := matcher.bearing(n.features, self.nodes[i + SIDE_AHEAD].features)) is None else b)))
+            n.side = None if np.isnan(side) else side
+        if new.keys() != known.keys():
+            np.savez(cache, **new)
+
+    def known_dodge(self, place):
+        """С какой стороны обошли препятствие в прошлые прогоны: 1 вправо, -1 влево, None не знаем."""
+        near = min(self.dodged, key=lambda k: abs(int(k) - place), default=None)
+        return self.dodged[near] if near is not None and abs(int(near) - place) <= DODGE_NEAR else None
+
+    def learn(self, place, key):
+        """Препятствие обошли клавишей key: запомнить для следующих прогонов."""
+        self.dodged = {k: v for k, v in self.dodged.items() if abs(int(k) - place) > DODGE_NEAR}
+        self.dodged[str(int(place))] = 1 if key == "d" else -1
+        (self.folder / "dodges.json").write_text(json.dumps(self.dodged), encoding="utf-8")
+
+    def drift(self, node):
+        """Градусы: насколько правее, чем при показе, лежит дальнейший путь. None: не видно."""
+        if node + SIDE_AHEAD >= len(self.nodes) or self.nodes[node].side is None:
+            return None
+        here = self.matcher.bearing(self.now, self.nodes[node + SIDE_AHEAD].features)
+        return None if here is None else (here - self.nodes[node].side + 180) % 360 - 180
+
+    @staticmethod
+    def save(folder, nodes):
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        for i, n in enumerate(nodes):
+            cv2.imencode(".jpg", n.image, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tofile(folder / f"{i:04d}.jpg")
+        (folder / "route.json").write_text(json.dumps(
+            [{"hold": sorted(n.hold), "heading": round(n.heading, 2), "tap": n.tap, **({"after": n.after} if n.after else {})} for n in nodes]), encoding="utf-8")
+
+    def locate(self, gray, around=None, behind=BEHIND, ahead=AHEAD) -> Fix | None:
+        """Где мы. around=None: искать по всему маршруту."""
+        self.now = now = self.matcher.features(gray)
+        span = range(len(self.nodes)) if around is None else range(
+            max(0, int(around) - behind), min(len(self.nodes), int(around) + ahead + 1))
+        found = [Fix(i, *r) for i in span if (r := self.matcher.compare(now, self.nodes[i].features))]
+        found = [f for f in found if f.points >= ENOUGH]
+        return max(found, key=lambda f: f.points * min(f.scale, 1 / f.scale) ** 2, default=None)    # похожих узлов много: тот, до которого дошли
+
+
+class Follower:
+    """step(кадр, время) -> Command. done: дошли, lost: место не узнаём."""
+    def __init__(self, route, press=None, start=None):
+        self.route, self.press = route, press or {}
+        self.span = SEARCH_SPAN if start is not None else len(route.nodes)
+        lost, start = start is None, start or 0
+        self.place, self.at, self.heading = float(start), None, route.nodes[start].heading   # heading: наша оценка в системе маршрута
+        self.seen_at, self.fix, self.done, self.lost = None, None, False, False
+        self.tapped, self.key, self.key_until = -1, None, 0.0
+        self.best, self.best_at = float(start), float("inf")
+        self.search, self.look_at, self.left = int(lost), 0.0, 0.0    # шагов поиска, когда смотреть, сколько довернуть
+        self.dark_node, self.dark_at = -1, 0.0    # у какого узла и с какого времени ждём темноты
+        self.began, self.dodges, self.dodge_place, self.dodge, self.dodge_until = None, 0, 0.0, "a", 0.0
+        self.start = int(start)    # ожидания до места старта не наши
+        self.floor = int(start)    # узел последнего сделанного крутого поворота
+        self.raw, self.past, self.black_at = None, [], float("inf")
+        self.short_node, self.short_at, self.short_for = -9, 0.0, 0.0     # до какого узла доходим и с какого времени
+        self.reach_node, self.reach_at = -1, 0.0    # к какой кнопке подбираемся и с какого времени
+        self.blind_tap, self.reach_seen = None, 0.0    # узел, где нажали без подсказки; когда кнопку видели
+        self.over_node, self.over_until, self.excess = -1, 0.0, 0.0     # поворот, который проскочили; до какого времени отходим
+        self.drift = None          # градусы: насколько снесло влево (дальнейший путь правее)
+        self.back = 0.0            # до какого времени пятимся
+        self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
+        self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране
+
+    def step(self, gray, now, delay=0.12) -> Command:
+        nodes, dt = self.route.nodes, 0.0 if self.at is None else min(now - self.at, 0.3)
+        self.at = now
+        self.began = now if self.began is None else self.began
+        self.black_at = min(self.black_at, now)
+        self.dim = float(np.median(gray)) < DARK
+        self.seen_at = now if self.seen_at is None else self.seen_at
+        self.best_at = min(self.best_at, now)
+        if now < self.key_until:
+            return Command(frozenset({self.key}))
+        if self.search:
+            return self._search(gray, now, dt)
+        if self.fleeing:
+            return self._flee(now, dt)
+        if now < self.over_until:
+            self.seen_at = self.best_at = now
+            return Command(frozenset({"s"}))
+        if now < self.dodge_until:
+            self.seen_at = now
+            return Command(frozenset({self.dodge, "shift"}))
+        tap = self.next_tap()
+        self.fix = fix = self.route.locate(gray, self.place, min(BEHIND, int(self.place) - self.floor), min(AHEAD, tap - int(self.place)))
+        if self.route.now[1] is not None:
+            self.black_at = now
+        elif now - self.black_at < BLACK_WAIT:           # экран чёрный: стоим, пока что-то не станет видно
+            self.seen_at = self.best_at = now
+            return Command()
+        self.turns = [t for t in self.turns if now - t[0] <= delay]
+        drift = self.route.drift(fix.node) if fix and "w" in nodes[fix.node].hold else None
+        before, self.raw = self.raw, None if drift is None else drift - fix.error      # поворот камеры не снос
+        self.drift = self.raw if None not in (before, self.raw) and before * self.raw > 0 else None      # один замер бывает ложным
+        if fix:
+            self.seen_at = now
+            pending = sum(d for _, d in self.turns)
+            self.heading += 0.7 * (nodes[fix.node].heading - fix.error + pending - self.heading) if abs(
+                nodes[fix.node].heading - fix.error + pending - self.heading) < 60 else 0
+            ahead = 1 if fix.scale > 1.08 else 0
+            node = fix.node
+            while node + 1 < len(nodes) and not nodes[node].hold and not nodes[node].tap and abs(nodes[node + 1].heading - self.heading) < SHARP:
+                node += 1            # здесь только поворачивались, и поворот уже сделан: пора идти, а не стоять
+            step = node + ahead - self.place
+            if self.place > self.best + 0.5:
+                self.best, self.best_at = self.place, now
+            if step > 0 or now - self.best_at < STALL:       # в тёмных местах соседние кадры одинаковы: не стоять вечно
+                self.place += 0.5 * step
+            turn = self._passed(fix)
+            if turn:
+                self.over_node, self.place = turn, float(turn)
+                self.over_until = now + min(1.5, 1.6 * STEP * self.excess / CLOSER)     # назад идём медленнее, чем бежали
+                return Command(frozenset({"s"}))
+        index = int(min(self.place, len(nodes) - 1))
+        if now - self.began < max((n.after for n in nodes[self.start:index + 1]), default=0.0):     # узел с ожиданием могли и перескочить
+            self.seen_at = self.best_at = now
+            self.past = []
+            return Command()
+        if self.blind_tap is not None:           # нажали вслепую: увидим подсказку, нажмём ещё раз
+            node = nodes[self.blind_tap]
+            if self.place > self.blind_tap + TAP_NEAR:
+                self.blind_tap = None
+            elif self.route.matcher.prompted(gray, node.image):
+                self.blind_tap, self.key = None, node.tap
+                self.key_until = self.seen_at = self.best_at = now + self.press.get(self.key, 0.1)
+                return Command(frozenset({self.key}))
+        if tap < len(nodes) and self.place >= tap - TAP_NEAR and self.route.matcher.prompts(nodes[tap].image):
+            command = self._reach(gray, now, dt, tap)
+            if command:
+                return command
+        if self._stuck(now):
+            return Command(frozenset({self.dodge, "shift"}))
+        target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
+        if abs(target.heading - nodes[index].heading) > SHARP:       # крутой поворот показан на месте: не срезаем
+            target = nodes[index]
+        error = target.heading - self.heading
+        aligned = abs(error) < SHARP
+        short = self._short(fix, now)
+        if short:
+            error = nodes[fix.node].heading - self.heading
+            aligned = abs(error) < SHARP
+            self.place = min(self.place, float(fix.node))
+        elif aligned and not self._waits_for_dark(gray, now):
+            self.place += dt / STEP
+        self.place = min(max(self.place, self.floor), tap, len(nodes) - 1.0)
+        for i in range(max(self.floor, int(self.place) - 6) + 1, int(self.place) + 1):              # крутой поворот сделан: назад за него не откатываем
+            there = fix and fix.node == i - 1 and fix.scale >= 0.98       # дошли до последнего узла перед поворотом: теперь только поворачивать
+            if abs(nodes[i].heading - nodes[i - 1].heading) > SHARP and (there or abs(nodes[i].heading - self.heading) < SHARP):
+                self.floor = i
+        index = int(self.place)
+        for i in range(self.tapped + 1, index + 1):
+            if nodes[i].tap:
+                self.tapped, self.key = i, nodes[i].tap
+                self.key_until = now + self.press.get(self.key, 0.1)
+                return Command(frozenset({self.key}))
+        self.tapped = max(self.tapped, index)
+        blind = self._blind(index)       # в темноте узнавать нечего: идём по памяти
+        if now - self.seen_at > SEARCH_AFTER * (4 if blind else 1):
+            self.search, self.back = 1, now + BACK_OFF
+            self.look_at = self.back + SEARCH_WAIT
+            return Command()
+        self.done = self.place >= len(nodes) - 1.5 and abs(error) < 3
+        if self.done:
+            return Command()
+        limit = TURN_SPEED * dt
+        turn = max(-limit, min(limit, error * (1 if abs(error) > 20 else min(1, GAIN * dt))))
+        self.heading += turn
+        self.turns.append((now, turn))
+        go = index
+        while go + 1 < len(nodes) and not nodes[go].hold and not nodes[go].tap and abs(nodes[go + 1].heading - self.heading) < SHARP:
+            go += 1              # поворот на месте уже сделан: не стоять, а идти, как дальше по показу
+        hold = nodes[go].hold if aligned and index < len(nodes) - 1 else frozenset()
+        if short and aligned:
+            hold = frozenset({"w", "shift"})
+        if "w" in hold and self.drift is not None and SIDE_FROM < abs(self.drift) < SIDE_TO:
+            hold |= {"d" if self.drift > 0 else "a"}
+        if "w" not in hold:
+            self.past = []
+        return Command(hold, None, turn)
+
+    def flee(self, now):
+        """Впереди враг: бежать назад по пройденному пути. False: уже бежим или сейчас нельзя."""
+        if self.search or now < self.key_until or now < self.flee_until:
+            return False
+        self.flee_until, self.fleeing = now + FLEE, True
+        self.dodge_until = self.over_until = 0.0
+        return True
+
+    def _flee(self, now, dt):
+        nodes, run = self.route.nodes, now < self.flee_until
+        self.seen_at = self.best_at = now
+        if now >= self.flee_until + CALM:           # тихо: узнаём, где мы, и идём дальше
+            self.fleeing, self.search, self.look_at, self.back = False, 1, now, 0.0
+            return Command()
+        while run and self.place > self.start and "w" not in nodes[int(self.place)].hold:      # здесь только поворачивались
+            self.place = max(float(self.start), self.place - 1)
+        error = (nodes[int(self.place)].heading + (180 if run else 0) - self.heading + 180) % 360 - 180
+        limit = TURN_SPEED * dt
+        turn = max(-limit, min(limit, error))
+        self.heading += turn
+        go = run and abs(error) < 40 and self.place > self.start
+        if go:
+            self.place = max(float(self.start), self.place - dt / STEP)
+        return Command(frozenset({"w", "shift"}) if go else frozenset(), None, turn)
+
+    def _passed(self, fix):
+        """Проскочили место крутого поворота: вид крупнее показанного. Узел поворота, до которого надо отойти, или None."""
+        nodes = self.route.nodes
+        turn = next((i for i in (fix.node + 1, fix.node + 2) if i < len(nodes) and abs(nodes[i].heading - nodes[i - 1].heading) > 2 * SHARP), None)
+        if not turn or turn == self.over_node or "w" not in nodes[turn - 1].hold or nodes[turn].dark:
+            return None
+        self.excess = float(np.log(fix.scale)) - CLOSER * (turn - 1 - fix.node)
+        return turn if self.excess > OVER else None
+
+    def _short(self, fix, now):
+        """Узел узнан, но издалека: сначала дойти до него, потом поворачивать дальше."""
+        nodes = self.route.nodes
+        turn = fix and any(abs(b.heading - a.heading) > SHARP for a, b in zip(nodes[fix.node:fix.node + 3], nodes[fix.node + 1:fix.node + 3]))
+        if not turn or fix.scale >= SHORT or not any("w" in n.hold for n in nodes[max(0, fix.node - 2):fix.node + 1]):
+            return False
+        if self.short_node < fix.node - 3 or self.short_node > fix.node + 3:
+            self.short_node, self.short_at = fix.node, now
+            self.short_for = min(SHORT_WAIT, 1.2 * STEP * float(np.log(1 / fix.scale)) / CLOSER)     # столько до него идти, не дольше: пробежим мимо
+        return now - self.short_at < self.short_for
+
+    def next_tap(self):
+        """Ближайший узел с несделанным нажатием: дальше него место не продвигаем."""
+        nodes = self.route.nodes
+        return next((i for i in range(self.tapped + 1, len(nodes)) if nodes[i].tap), len(nodes))
+
+    def _reach(self, gray, now, dt, tap):
+        """Подбираемся к кнопке, пока не появится подсказка. None: ещё идём обычным путём."""
+        node = self.route.nodes[tap]
+        seen = self.route.matcher.prompted(gray, node.image)
+        if not seen and self.place < tap - 1:
+            return None
+        if self.reach_node != tap:
+            self.reach_at = self.reach_seen = now
+        self.reach_node = tap
+        if seen or now - self.reach_at > TAP_WAIT:
+            self.blind_tap = None if seen else tap
+            self.place, self.tapped, self.key = float(tap), tap, node.tap
+            self.key_until = self.seen_at = self.best_at = now + self.press.get(self.key, 0.1)
+            return Command(frozenset({self.key}))
+        self.seen_at = self.best_at = now
+        found = self.route.matcher.compare(self.route.now, node.features)
+        found = found if found and found[0] >= ENOUGH else None
+        self.reach_seen = now if found else self.reach_seen
+        away = now - self.reach_seen
+        look = LOOK[int((away - 2 * REACH_BACK) / LOOK_STEP) % len(LOOK)] if away > 2 * REACH_BACK else 0     # отошли, а кнопки нет: осмотреться
+        error = found[1] - sum(d for _, d in self.turns) if found else node.heading + look - self.heading
+        limit = TURN_SPEED * dt
+        turn = max(-limit, min(limit, error * min(1, GAIN * dt)))
+        self.heading += turn
+        self.turns.append((now, turn))
+        if away > REACH_BACK and not look:       # перед глазами пустая стена: отойти, пока кнопка не покажется
+            return Command(frozenset({"s"}), None, turn)
+        near = found[2] if found else 0.9
+        step = "w" if near < 0.98 else "s" if near > 1.08 else ""
+        go = step and abs(error) < SHARP and (near < 0.8 or (now - self.reach_at) % 0.45 < 0.15)     # вблизи шажками
+        return Command(frozenset(step if go else ""), None, turn)
+
+    def _stuck(self, now):
+        """Держим «вперёд» уже STILL секунд, а картинка та же: упёрлись. Поворот камеры не в счёт."""
+        if self.place > self.dodge_place + 6:
+            if self.dodges:
+                self.route.learn(self.dodge_place, self.dodge)
+            self.dodges = 0
+        self.past = [x for x in self.past if now - x[0] <= STILL + 0.4] + [(now, self.route.now)]
+        old = self.past[0]
+        if now - old[0] < STILL or self.dodges >= len(DODGE):
+            return False
+        pairs = self.route.matcher.pairs(self.route.now, old[1], 12)
+        if not pairs:
+            return False
+        shift = pairs[1] - pairs[0]
+        if np.median(np.linalg.norm(shift - np.median(shift, axis=0), axis=1)) > 1.5:
+            return False
+        side, seconds = DODGE[self.dodges]
+        if not self.dodges:
+            known = self.route.known_dodge(self.place)      # как обошли в прошлый раз, иначе куда ведёт путь, иначе влево
+            self.dodge_side = known or (1 if self.drift and 8 < self.drift < SIDE_TO else -1)
+        self.dodge, self.dodges = "d" if side * self.dodge_side > 0 else "a", self.dodges + 1
+        self.dodge_place, self.past, self.dodge_until = self.place, [], now + seconds
+        self.best_at = self.dodge_until
+        return True
+
+    def _blind(self, i):
+        return self.dim or self.route.nodes[i].dark or self.route.nodes[max(0, i - 5)].dark
+
+    def _waits_for_dark(self, gray, now):
+        nodes, i = self.route.nodes, int(self.place)
+        if i == 0 or not nodes[i].dark or nodes[i - 1].dark or np.median(gray) < LIT:
+            return False
+        if self.dark_node != i:
+            self.dark_node, self.dark_at = i, now
+        return now - self.dark_at < DARK_WAIT
+
+    def _search(self, gray, now, dt) -> Command:
+        if now < self.back:
+            return Command(frozenset({"s"}))
+        if self.left:
+            limit = TURN_SPEED * dt
+            turn = max(-limit, min(limit, self.left))
+            self.left -= turn
+            self.look_at = now + SEARCH_WAIT
+            return Command(turn=turn)
+        if now < self.look_at:
+            return Command()
+        span = self.span * (3 if self.search > 1 + 360 // SEARCH_STEP else 1)     # полный круг не помог: мы дальше, чем думали
+        self.fix = fix = self.route.locate(
+            gray, self.place, span, span if self.span > SEARCH_SPAN else min(span, self.next_tap() - int(self.place)))
+        if fix:
+            self.place, self.heading = float(fix.node), self.route.nodes[fix.node].heading - fix.error
+            self.floor = 0
+            self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
+            self.tapped = max(self.tapped, fix.node - 1)
+            self.best, self.best_at = self.place, now
+            return Command()
+        self.search += 1
+        self.lost = self.search > SEARCH_TURNS
+        self.left = 0.0 if self.lost else float(SEARCH_STEP)
+        if self.search == 1 + 360 // SEARCH_STEP:
+            self.back = now + BACK_OFF
+        return Command()

@@ -1,0 +1,338 @@
+"""Бот для игр от первого и третьего лица. Игра задаётся профилем: bot/games/*.py, по умолчанию fnaf.
+
+    python play.py                  # наблюдение: печатает решения, ввода нет
+    python play.py --game witcher3   # другая игра
+    python play.py --control        # настоящий ввод
+    python play.py --control --now --objective "..."   # игра стоит на паузе: снять, играть, снова пауза
+    python play.py --control --turn-test   # один оборот на 360 градусов, чтобы подобрать --counts-per-degree
+
+F8 в окне игры: старт и пауза. F9: выход. Потеря фокуса ставит на паузу. Время работы ограничено.
+Кадры окна игры уходят в Gemini: закройте уведомления поверх игры.
+"""
+import argparse, ctypes, json, os, queue, threading, time
+from dataclasses import replace
+from pathlib import Path
+
+import cv2
+from PIL import Image
+
+from bot.game import GameWindow, Hands, NoInput, WindowsInput
+from bot.motor import Command, Motor
+from bot.policy import Do, decide
+from bot.profile import load, names
+from bot import scan
+from bot.reflex import ReflexObserver
+from bot.enemies import Detector, Watcher, chaser
+from bot.route import Follower, Matcher, Route, small
+from bot.state import BotState, Scene, View
+from bot.strategist import PASSED, SCAN_MODEL, DailyLimit, ask, describe, encode, look, model
+
+TICK = 0.05          # с
+LOOK_HIDDEN = 7.0    # с: в укрытии спешить некуда, а запросов в сутки всего 500 на модель
+SAME_SCAN = 2        # столько раз подряд картинка не изменилась между вопросами: осматриваемся, а не спрашиваем
+SAME_STOP = 8        # и столько: заканчиваем запуск
+LOST_VIEWS = 12      # столько ответов «не игра» подряд: заканчиваем запуск
+SLIDE = 0.7          # с: упёрлись: сначала шаг вбок, он ничего не стоит
+SLIDE_EVERY = 7.0    # с: если опять упёрлись раньше, осматриваемся
+LOOK_EVERY = 4.0     # с: бесплатный лимит 15 запросов в минуту
+
+
+def pressed(key) -> bool:
+    return bool(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8001)
+
+
+EYES_EVERY = 0.2     # с: как часто показывать кадр сети, которая ищет врагов
+
+
+class Session:
+    """От F8 до паузы: память бота каждый раз чистая."""
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False):
+        self.profile, self.skills = profile, frozenset(profile.taps)
+        self.window, self.hands, self.log = window, hands, log
+        self.state, self.motor, self.observer = BotState(objective=objective, exit_known=bool(profile.exit_template)), Motor(profile), ReflexObserver(profile)
+        self.frames = frames        # папка для кадров, которые ушли в Gemini
+        self.answers, self.busy, self.last_look = queue.Queue(), False, float("-inf")
+        self.walking, self.shown = False, None
+        self.guide = f"\n\nLevel guide:\n{guide}" if guide else ""
+        self.finished = None            # причина закончить раньше времени
+        self.asked_image, self.same = None, 0
+        self.lost = 0                   # ответов «не игра» подряд, обзор их не обнуляет
+        self.scan, self.ways = None, queue.Queue()
+        self.route, self.offline = route, offline      # offline: Gemini не спрашиваем совсем
+        self.follower, self.noted = None, 0.0
+        self.eyes, self.eyed, self.told = None, 0.0, float("-inf")
+        if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
+            self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
+        if route:
+            self._join_route(window.grab())
+        self.slide_at, self.slide_key = float("-inf"), "d"
+
+    def _join_route(self, image):
+        """Найти себя на маршруте и идти по нему."""
+        fix = self.route.locate(small(image))
+        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None)   # None: ищет себя, поворачиваясь
+        if fix:
+            self.follower.heading -= fix.error
+        self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
+
+    def _follow(self, image, now) -> bool:
+        f = self.follower
+        if self.offline and self.observer.over(image):
+            self.log("route_end", done=False, lost=False, over=True, place=round(f.place, 1))
+            self.follower, self.finished = None, "игра окончена"
+            self.hands.release()
+            return False
+        self._watch_enemies(image, now)
+        command = f.step(small(image), now)
+        self.walking = "w" in command.hold and not command.turn
+        if now - self.noted >= 1 or f.done or f.lost:
+            self.noted = now
+            name = self._save(image) if self.frames else None
+            self.log("follow", place=round(f.place, 1), search=f.search, dodges=f.dodges, drift=f.drift and round(f.drift), points=f.fix and f.fix.points, error=f.fix and round(f.fix.error, 1),
+                     fleeing=f.fleeing, seen=self.eyes and [[e.name, round(e.sure, 2), round(e.angle), round(e.height, 2)] for e in self.eyes.seen[1]],
+                     heading=round(f.heading), hold=sorted(command.hold), frame=name)
+        if f.done or f.lost:
+            self.log("route_end", done=f.done, lost=f.lost, place=round(f.place, 1))
+            self.follower = None
+            if self.offline:
+                self.finished = "маршрут пройден" if f.done else "потерял маршрут"
+                self.hands.release()
+                return False
+        return self.hands.apply(command)
+
+    def _watch_enemies(self, image, now):
+        """Показать кадр сети и бежать назад, если впереди тот, кто гонится."""
+        if not self.eyes:
+            return
+        if now - self.eyed >= EYES_EVERY:
+            self.eyed = now
+            self.eyes.show(image, now)
+        at, enemies = self.eyes.seen
+        if self.eyes.error:
+            self.log("eyes_error", error=self.eyes.error)
+            self.eyes = None
+        elif at > self.told and now - at < 0.6:
+            self.told = at
+            enemy = chaser(enemies, self.profile.chasers)
+            if enemy and self.follower.flee(now):
+                self.log("flee", name=enemy.name, sure=round(enemy.sure, 2), angle=round(enemy.angle), height=round(enemy.height, 2),
+                         place=round(self.follower.place, 1), late=round(now - at, 2), frame=self._save(image) if self.frames else None)
+
+    def _save(self, image):
+        self.frames.mkdir(parents=True, exist_ok=True)
+        name = f"{len(list(self.frames.iterdir())):03d}.jpg"
+        (self.frames / name).write_bytes(cv2.imencode(".jpg", image)[1].tobytes())
+        return name
+
+    def _ask(self, image, at, objective):
+        rgb = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        self.answers.put(look(rgb, at, self.profile.prompt + self.guide, objective, fov=self.profile.fov, places=self.state.places))
+
+    def _ask_way(self, image, objective, ways):
+        rgb = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        goal = (scan.GOAL.format(objective) if objective else "") + self.guide
+        if self.state.places:
+            goal += PASSED.format(", ".join(map(str, self.state.places)))
+        raw, way, error, use, start = "", None, None, None, time.monotonic()
+        for prefer in (SCAN_MODEL, None):
+            try:
+                use = model(prefer)
+                raw = ask(encode(rgb, rgb.width), scan.PROMPT.format(goal=goal), use=use)
+                way = scan.parse(raw, self.profile.fov)
+                break
+            except Exception as e:       # сеть, лимит или формат: вторая модель, потом запасной путь scan
+                error = f"{error or ''} {use}: {describe(e, use)}".strip()
+        ways.put((way, raw, error, round(time.monotonic() - start, 2)))
+
+    def _scan(self, image, now) -> bool:
+        """Обзор вместо обычного такта. Обычные вопросы к Gemini в это время не задаются."""
+        def send(picture):
+            self.last_look = time.monotonic()
+            if self.frames:
+                self.log("frame", name=self._save(picture))
+            threading.Thread(target=self._ask_way, args=(picture, self.state.objective, self.ways), daemon=True).start()
+        if self.scan is None:
+            self.scan, self.ways = scan.Scan(send, now), queue.Queue()   # опоздавший ответ прошлого обзора сюда не попадёт
+            self.log("scan")
+        while not self.ways.empty():
+            way, raw, error, seconds = self.ways.get()
+            self.log("way", degrees=way, raw=raw, error=error, seconds=seconds)
+            self.scan.answer(way)
+        command = self.scan.step(image, now)
+        self.walking = False
+        if self.scan.done:
+            if self.scan.stuck_camera:
+                self.log("camera", error="камера не поворачивается")
+            self.scan, self.motor, self.shown = None, Motor(self.profile), None
+            self.state = self.state.see(View(now, Scene.PLAY))   # путь выбран: прямо
+        return self.hands.apply(command)
+
+    def step(self) -> bool:
+        if not self.window.focused():      # до снимка: иначе в кадр попадёт чужое окно
+            self.hands.release()
+            return False
+        now = time.monotonic()
+        image = self.window.grab()
+        if not self.window.focused():
+            self.hands.release()
+            return False
+        self.state = self.state.sense(self.observer.observe(image, now, self.walking))
+        while not self.answers.empty():
+            answer = self.answers.get()
+            self.busy = False
+            self.log("look", seconds=round(answer.seconds, 2), raw=answer.raw, error=answer.error)
+            if answer.view:
+                self.state = self.state.see(answer.view)
+                self.lost = self.lost + 1 if answer.view.scene is Scene.OTHER else 0
+        if self.lost >= LOST_VIEWS:
+            self.finished = "игры долго не видно, запросы бережём"
+            self.hands.release()
+            return False
+        if self.offline:
+            if self.follower:
+                return self._follow(image, now)
+            self.finished = "место на маршруте не найдено"
+            return False
+        try:
+            model()
+        except DailyLimit as e:
+            self.finished = str(e)
+            self.hands.release()
+            return False
+        if self.scan:
+            if not self.state.hidden and decide(self.state, now, self.skills).do is not Do.USE:
+                return self._scan(image, now)
+            self.scan, self.motor, self.ways = None, Motor(self.profile), queue.Queue()   # кнопка или укрытие важнее обзора
+        if not self.busy and now - self.last_look >= (LOOK_HIDDEN if self.state.hidden else LOOK_EVERY):
+            if self.asked_image is not None and not self.state.hidden and scan.alike([self.asked_image, image]):
+                self.same += 1
+            else:
+                self.same = 0
+            self.asked_image = image
+            if self.same >= SAME_STOP:
+                self.finished = "ничего не меняется, запросы бережём"
+                self.hands.release()
+                return False
+            if self.same >= SAME_SCAN:
+                self.last_look = now
+                return self._scan(image, now)
+            self.busy, self.last_look = True, now
+            if self.frames:
+                self.log("frame", name=self._save(image))
+            threading.Thread(target=self._ask, args=(image, now, self.state.objective), daemon=True).start()
+
+        now = time.monotonic()
+        action = decide(self.state, now, self.skills)
+        if self.follower and action.do in (Do.WAIT, Do.EXPLORE, Do.SCAN, Do.OPEN_WATCH, Do.USE) and not self.state.hidden:
+            return self._follow(image, now)
+        reflex = self.state.reflex
+        if action.do is Do.SCAN and reflex.stuck_since is not None and action.basis == reflex.stuck_since and now - self.slide_at > SLIDE_EVERY:
+            self.slide_at, self.slide_key = now, "a" if self.slide_key == "d" else "d"
+            self.log("slide", key=self.slide_key)
+        if now - self.slide_at < SLIDE and action.do in (Do.SCAN, Do.EXPLORE):
+            self.walking = False
+            return self.hands.apply(Command(frozenset({"w", self.slide_key})))
+        if action.do is Do.SCAN:
+            return self._scan(image, now)
+        command = self.motor.step(action, now)
+        if action.do is Do.USE and command.tap:
+            self.state = replace(self.state, used_at=now)
+        self.walking = "w" in command.hold and not command.turn
+        if (action.do, action.turn) != self.shown or command.tap:
+            self.shown = action.do, action.turn
+            self.log("action", do=action.do.value, turn=action.turn.value, tap=command.tap)
+        return self.hands.apply(command)
+
+
+def turn_test(hands):
+    for _ in range(40):
+        if not hands.apply(Command(turn=9.0)):
+            return
+        time.sleep(TICK)
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--game", default="fnaf", choices=names())
+    a.add_argument("--control", action="store_true", help="отправлять настоящий ввод")
+    a.add_argument("--now", action="store_true", help="игра на паузе: начать без F8 и в конце вернуть паузу")
+    a.add_argument("--objective", help="начальное задание для Gemini")
+    a.add_argument("--guide", type=Path, help="текст с ориентирами уровня, например guides/west_arcade.txt")
+    a.add_argument("--route", type=Path, help="папка маршрута, записанного teach.py")
+    a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
+    a.add_argument("--turn-test", action="store_true")
+    a.add_argument("--counts-per-degree", type=float, help="чувствительность мыши (иначе из профиля), подобрать через --turn-test")
+    a.add_argument("--minutes", type=float, default=4.0)
+    a = a.parse_args()
+    if not (a.turn_test or a.offline) and not os.environ.get("GEMINI_API_KEY"):
+        raise SystemExit("Задайте переменную окружения GEMINI_API_KEY")
+    if a.now and not a.control:
+        raise SystemExit("--now работает только вместе с --control")
+    profile = load(a.game)
+    guide = a.guide.read_text(encoding="utf-8") if a.guide else ""
+    route = Route(a.route, Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)) if a.route else None
+    scale = a.counts_per_degree or profile.counts_per_degree
+    if not profile.tested:
+        print(f"Профиль {profile.name} на живой игре ещё не проверен: начните без --control, потом --turn-test")
+    window = GameWindow(profile.processes, profile.title, profile.required_argument)
+    path = Path(__file__).parent / "runs" / time.strftime("play_%Y%m%d_%H%M%S.jsonl")
+    path.parent.mkdir(exist_ok=True)
+    began = time.monotonic()
+
+    def log(kind, **data):
+        line = json.dumps({"t": round(time.monotonic() - began, 2), "event": kind, **data}, ensure_ascii=False)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        print(line, flush=True)
+
+    deadline = None
+    hands = Hands(WindowsInput(window) if a.control else NoInput(),
+                  lambda: window.focused() and time.monotonic() < deadline, scale)
+    print("УПРАВЛЕНИЕ: ввод будет отправляться" if a.control else "НАБЛЮДЕНИЕ: ввода нет")
+    print("Перейдите в окно игры. F8: старт и пауза, F9: выход.")
+    pressed(0x77), pressed(0x78)     # сбросить старые нажатия
+    session = None
+    try:
+        if a.now:
+            from drive import Drive
+            drive = Drive(scale, window)
+            drive.focus()
+            eyes = ReflexObserver(profile)
+            if not profile.pause_template or eyes.paused(window.grab()):
+                drive.run("esc:0.08 wait:0.6")
+            deadline = time.monotonic() + a.minutes * 60
+            session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline)
+            log("start", objective=a.objective)
+        while not pressed(0x78):
+            start = time.monotonic()
+            if deadline and start >= deadline:
+                print("Время вышло.")
+                break
+            if pressed(0x77) and window.focused():
+                hands.release()
+                deadline = deadline or start + a.minutes * 60
+                if a.turn_test:
+                    turn_test(hands)
+                    break
+                session = None if session else Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline)
+                log("start" if session else "pause")
+                while ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000:
+                    time.sleep(0.01)
+                pressed(0x77)
+            if session and not session.step():
+                log("pause", reason=session.finished or "окно игры не впереди или время вышло")
+                if a.now:
+                    break
+                session = None
+            time.sleep(max(0.005, TICK - (time.monotonic() - start)))
+    finally:
+        hands.release()
+        view = session.state.view if session else None
+        if a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
+            if not profile.pause_template or not eyes.paused(window.grab()):
+                drive.run("esc:0.08")
+        print("Остановлено, клавиши отпущены. Журнал:", path)
+
+
+if __name__ == "__main__":
+    main()

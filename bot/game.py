@@ -1,0 +1,161 @@
+"""Окно игры: найти, снять кадр, отправить ввод. Проверки по образцу fnaf_live.py."""
+import ctypes
+from ctypes import wintypes
+
+import cv2
+import numpy as np
+
+SCAN = {"w": 0x11, "a": 0x1E, "d": 0x20, "s": 0x1F, "1": 2, "2": 3, "e": 0x12, "shift": 0x2A, "tab": 0x0F, "enter": 0x1C}   # других клавиш бот не нажимает
+MAX_MOUSE = 200
+
+
+class GameWindow:
+    def __init__(self, processes, title, required_argument=None):
+        import psutil
+        import win32gui
+        import win32process
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))   # иначе координаты масштабируются
+        self.gui, self.process = win32gui, win32process
+        found = []
+
+        def visit(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and title in win32gui.GetWindowText(hwnd).lower():
+                pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                if psutil.Process(pid).name().lower() in processes:
+                    found.append((hwnd, pid))
+        win32gui.EnumWindows(visit, None)
+        if len(found) != 1:
+            raise SystemExit(f"Нужно ровно одно окно игры ({title}), найдено {len(found)}")
+        self.hwnd, self.pid = found[0]
+        if required_argument and required_argument not in psutil.Process(self.pid).cmdline():
+            raise SystemExit(f"Запустите игру с параметром {required_argument}: без него бот не работает")
+
+    def focused(self) -> bool:
+        return (self.gui.GetForegroundWindow() == self.hwnd
+                and self.process.GetWindowThreadProcessId(self.hwnd)[1] == self.pid)
+
+    def center_cursor(self):
+        """Курсор в середину игры. Если трансляция его отпустила, повороты и щелчки уходят мимо окна."""
+        _, _, width, height = self.gui.GetClientRect(self.hwnd)
+        ctypes.windll.user32.SetCursorPos(*self.gui.ClientToScreen(self.hwnd, (width // 2, height // 2)))
+
+    def keep_cursor(self):
+        left, top = self.gui.ClientToScreen(self.hwnd, (0, 0))
+        _, _, width, height = self.gui.GetClientRect(self.hwnd)
+        x, y = self.gui.GetCursorPos()
+        if not (left + 50 < x < left + width - 50 and top + 50 < y < top + height - 50):
+            self.center_cursor()
+
+    def grab(self):
+        """Только клиентская область окна, BGR. Вызывать, когда окно впереди: снимается то, что на экране."""
+        _, _, width, height = self.gui.GetClientRect(self.hwnd)
+        if width < 320 or height < 200:
+            raise RuntimeError("Окно игры свёрнуто или слишком маленькое")
+        left, top = self.gui.ClientToScreen(self.hwnd, (0, 0))
+        return grab_screen(left, top, width, height)
+
+
+def grab_screen(left, top, width, height):
+    import win32con
+    import win32gui
+    import win32ui
+    screen = win32gui.GetDC(0)
+    source = win32ui.CreateDCFromHandle(screen)
+    memory, bitmap = source.CreateCompatibleDC(), win32ui.CreateBitmap()
+    try:
+        bitmap.CreateCompatibleBitmap(source, width, height)
+        memory.SelectObject(bitmap)
+        memory.BitBlt((0, 0), (width, height), source, (left, top), win32con.SRCCOPY)
+        pixels = np.frombuffer(bitmap.GetBitmapBits(True), np.uint8).reshape(height, width, 4)
+        return cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
+    finally:
+        memory.DeleteDC()
+        source.DeleteDC()
+        win32gui.DeleteObject(bitmap.GetHandle())
+        win32gui.ReleaseDC(0, screen)
+
+
+class _Key(ctypes.Structure):
+    _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD), ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+
+class _Mouse(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("data", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+
+class _Union(ctypes.Union):
+    _fields_ = [("key", _Key), ("mouse", _Mouse)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("data", _Union)]
+
+
+class WindowsInput:
+    def __init__(self, window=None):
+        self.window = window       # если задано, перед поворотом курсор возвращается в окно
+
+    @staticmethod
+    def _send(kind, **data):
+        event = _Input(kind, _Union(**data))
+        if ctypes.windll.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
+            raise RuntimeError("Windows не принял ввод")
+
+    def key(self, name, pressed):
+        self._send(1, key=_Key(0, SCAN[name], 0x0008 | (0 if pressed else 0x0002), 0, 0))
+
+    def move(self, dx):
+        if self.window:
+            self.window.keep_cursor()
+        self._send(0, mouse=_Mouse(dx, 0, 0, 0x0001, 0, 0))
+
+
+class NoInput:
+    """Режим наблюдения: в систему ничего не уходит."""
+    def key(self, name, pressed): pass
+    def move(self, dx): pass
+
+
+class Hands:
+    """Держит клавиши. Любое нажатие проверяет allowed(); release() отпускает всё, что было нажато."""
+    def __init__(self, backend, allowed, counts_per_degree):
+        self.backend, self.allowed, self.scale = backend, allowed, counts_per_degree
+        self.down, self.rest = set(), 0.0
+
+    def apply(self, command):
+        """False, если вводить уже нельзя: тогда всё отпущено."""
+        if not self.allowed():
+            self.release()
+            return False
+        for name in self.down - command.hold:
+            self._up(name)
+        for name in command.hold - self.down:
+            self._down(name)
+        if command.tap and command.tap not in self.down:
+            self._down(command.tap)     # отпустится на следующем шаге, примерно через 50 мс
+        exact = command.turn * self.scale + self.rest
+        dx = max(-MAX_MOUSE, min(MAX_MOUSE, round(exact)))
+        self.rest = exact - dx          # не поместившееся довернём на следующих шагах
+        if dx:
+            self.backend.move(dx)
+        return True
+
+    def _down(self, name):
+        self.down.add(name)             # сначала запомнить: при сбое клавишу всё равно отпустим
+        self.backend.key(name, True)
+
+    def _up(self, name):
+        self.backend.key(name, False)
+        self.down.discard(name)
+
+    def release(self):
+        failed, self.rest = [], 0.0
+        for name in list(self.down):
+            try:
+                self._up(name)
+            except Exception:
+                failed.append(name)
+        if failed:
+            raise RuntimeError(f"Не удалось отпустить клавиши: {failed}")

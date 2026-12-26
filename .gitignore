@@ -1,0 +1,14 @@
+# кадры, журналы и записи игр: чужая графика, не публикуем
+runs/*
+!runs/*.py
+routes/
+recordings/
+shots/
+results/
+det/*
+!det/*.py
+*.onnx
+*.pt
+.venv*/
+__pycache__/
+.env
