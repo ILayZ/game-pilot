@@ -6,7 +6,9 @@
     python play.py --control --now --objective "..."   # игра стоит на паузе: снять, играть, снова пауза
     python play.py --control --turn-test   # один оборот на 360 градусов, чтобы подобрать --counts-per-degree
 
-F8 в окне игры: старт и пауза. F9: выход. Потеря фокуса ставит на паузу. Время работы ограничено.
+F8 в окне игры: старт и пауза. F9: выход. Потеря фокуса ставит на паузу.
+После паузы бот помнит, какие кнопки маршрута нажал: если начали попытку заново, перезапустите play.py.
+Время работы ограничено.
 Кадры окна игры уходят в Gemini: закройте уведомления поверх игры.
 """
 import argparse, ctypes, json, os, queue, threading, time
@@ -45,8 +47,8 @@ EYES_EVERY = 0.2     # с: как часто показывать кадр се�
 
 
 class Session:
-    """От F8 до паузы: память бота каждый раз чистая."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False):
+    """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None):
         self.profile, self.skills = profile, frozenset(profile.taps)
         self.window, self.hands, self.log = window, hands, log
         self.state, self.motor, self.observer = BotState(objective=objective, exit_known=bool(profile.exit_template)), Motor(profile), ReflexObserver(profile)
@@ -62,7 +64,7 @@ class Session:
         self.follower, self.noted = None, 0.0
         self.eyes, self.eyed, self.told = None, 0.0, float("-inf")
         if route:
-            self._join_route(window.grab())
+            self._join_route(window.grab(), history)
         self.slide_at, self.slide_key = float("-inf"), "d"
         if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
             self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
@@ -79,10 +81,15 @@ class Session:
         finally:
             self._close_eyes()
 
-    def _join_route(self, image):
+    def history(self):
+        """Что передать следующей сессии. Попытка кончилась: ничего."""
+        over = self.state.view is not None and self.state.view.scene is Scene.GAMEOVER
+        return None if self.finished or over or not self.follower else self.follower.history
+
+    def _join_route(self, image, history):
         """Найти себя на маршруте и идти по нему."""
         fix = self.route.locate(small(image))
-        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None)   # None: ищет себя, поворачиваясь
+        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None, history)   # None: ищет себя, поворачиваясь
         if fix:
             self.follower.heading -= fix.error
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
@@ -104,10 +111,14 @@ class Session:
                      fleeing=f.fleeing, seen=self.eyes and [[e.name, round(e.sure, 2), round(e.angle), round(e.height, 2)] for e in self.eyes.seen[1]],
                      heading=round(f.heading), hold=sorted(command.hold), frame=name)
         if f.done or f.lost:
-            self.log("route_end", done=f.done, lost=f.lost, place=round(f.place, 1))
+            unresolved = sorted((f.history.skipped | f.history.pending) - f.history.confirmed)
+            self.log("route_end", done=f.done and not unresolved, lost=f.lost, place=round(f.place, 1),
+                     unresolved=unresolved, held=sorted(f.history.held))
             self.follower = None
             if self.offline:
                 self.finished = "маршрут пройден" if f.done else "потерял маршрут"
+                if f.done and unresolved:
+                    self.finished = f"остались непроверенные действия: {unresolved}"
                 self.hands.release()
                 return False
         return self.hands.apply(command)
@@ -304,6 +315,7 @@ def main():
     print("Перейдите в окно игры. F8: старт и пауза, F9: выход.")
     pressed(0x77), pressed(0x78)     # сбросить старые нажатия
     session = None
+    history = None
     try:
         if a.now:
             from drive import Drive
@@ -327,10 +339,12 @@ def main():
                     turn_test(hands)
                     break
                 if session:
+                    history = session.history()
                     session.close()
                     session = None
                 else:
-                    session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline)
+                    session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, history)
+                    history = None
                 log("start" if session else "pause")
                 while ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000:
                     time.sleep(0.01)
@@ -339,6 +353,7 @@ def main():
                 log("pause", reason=session.finished or "окно игры не впереди или время вышло")
                 if a.now:
                     break
+                history = session.history()
                 session.close()
                 session = None
             time.sleep(max(0.005, TICK - (time.monotonic() - start)))
