@@ -1,5 +1,7 @@
 # game-pilot
 
+[![tests](https://github.com/ILayZ/game-pilot/actions/workflows/tests.yml/badge.svg)](https://github.com/ILayZ/game-pilot/actions/workflows/tests.yml)
+
 Бот для игр от первого лица под Windows. Путь ему показывают один раз, дальше он повторяет его сам, глядя только на экран: без доступа к памяти игры и без модов.
 
 *A screen-only game bot for Windows: teach a route once, it repeats it with OpenCV. Optional Gemini layer and a small enemy detector. Work in progress, comments are in Russian.*
