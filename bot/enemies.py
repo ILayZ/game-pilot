@@ -24,9 +24,21 @@ class Enemy:
     box: tuple         # x, y, x2, y2 в долях кадра
 
 
+def rejected(e, names):
+    if e.name not in names:
+        return "class"
+    if e.sure < CHASE_SURE:
+        return "confidence"
+    if abs(e.angle) >= AHEAD:
+        return "angle"
+    if not FAR < e.height < NEAR:
+        return "height"
+    return None
+
+
 def chaser(enemies, names):
     """Самый близкий враг впереди, от которого ещё есть смысл бежать, или None."""
-    return next((e for e in enemies if e.name in names and e.sure >= CHASE_SURE and abs(e.angle) < AHEAD and FAR < e.height < NEAR), None)
+    return next((e for e in enemies if rejected(e, names) is None), None)
 
 
 def decode(out, names, fov=90.0, sure=SURE):
