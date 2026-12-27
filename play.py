@@ -168,7 +168,10 @@ class Session:
             self.follower, self.finished = None, "игра окончена"
             return False
         self._watch_enemies(image, now)
+        known = set(f.history.confirmed)
         command = f.step(small(image), now)
+        for node in sorted(f.history.confirmed - known):
+            self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0))
         if self.recorder:
             self.recorder.event("route", place=f.place, heading=f.heading, search=f.search, fleeing=f.fleeing,
                                 fix=None if not f.fix else dict(node=f.fix.node, points=f.fix.points,
