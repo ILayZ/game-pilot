@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from bot.route import CALM, FLEE, Follower, Node
+from bot.route import CALM, FLEE, Fix, Follower, Node
 
 GRAY = np.full((360, 576), 50, np.uint8)
 RUN = frozenset({"w", "shift"})
@@ -16,11 +16,13 @@ def follower(place=20, headings=None, start=0):
     return f
 
 
-def play(f, seconds, now=0.0):
+def play(f, seconds, now=0.0, moving=False):
+    wall = np.tile((np.arange(576) % 80 < 40).astype(np.uint8) * 160, (360, 1))
     out = []
     while now < seconds:
         now += .05
-        out.append(f.step(GRAY, now) if f.fleeing else None)
+        frame = np.roll(wall, 30 * len(out), axis=1) if moving else GRAY
+        out.append(f.step(frame, now) if f.fleeing else None)
     return out
 
 
@@ -28,7 +30,7 @@ class FleeTest(unittest.TestCase):
     def test_turns_round_then_runs_back(self):
         f = follower()
         self.assertTrue(f.flee(0.0))
-        commands = play(f, FLEE - .1)
+        commands = play(f, FLEE - .1, moving=True)
         self.assertEqual(commands[0].hold, {"s"})
         self.assertEqual(commands[-1].hold, RUN)
         self.assertAlmostEqual(abs(sum(c.turn for c in commands)), 180, delta=1)
@@ -73,8 +75,10 @@ class FleeTest(unittest.TestCase):
         self.assertEqual(f.next_tap(), 20)
         self.assertIn("s", f.step(GRAY, .1).hold)
         f.step(GRAY, FLEE + CALM + .2)
-        f.route.locate = lambda *_: SimpleNamespace(node=18, error=0)
-        f.step(GRAY, FLEE + CALM + .3)
+        f.route.matcher.features = lambda _: (None, True)
+        f.route.match = lambda _, span: Fix(18, 30, 0, 1) if 18 in span else None
+        for t in (.3, .4):
+            f.step(GRAY, FLEE + CALM + t)
         self.assertEqual(f.next_tap(), 20)
         self.assertEqual(f.place, 18)
 
@@ -110,7 +114,7 @@ class FleeTest(unittest.TestCase):
     def test_never_behind_the_start(self):
         f = follower(place=12, start=10)
         f.flee(0.0)
-        play(f, FLEE)
+        play(f, FLEE, moving=True)
         self.assertEqual(f.place, 10)
 
     def test_can_run_again_while_waiting_but_not_while_running(self):
