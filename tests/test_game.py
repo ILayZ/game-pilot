@@ -29,17 +29,16 @@ class HandsTest(unittest.TestCase):
         self.assertFalse(self.hands.apply(Command(frozenset({"w"}), "e", 10)))
         self.assertEqual(sorted(self.fake.sent), [("shift", False), ("w", False)])
 
-    def test_turn_keeps_fractions_and_is_limited(self):
+    def test_turn_keeps_fractions_and_is_sent_whole(self):
         for _ in range(10):
             self.hands.apply(Command(turn=0.6))
         self.assertEqual(sum(self.fake.sent), 12)
         self.fake.sent.clear()
         self.hands.apply(Command(turn=1000))
-        self.assertEqual(self.fake.sent, [200])
-        for _ in range(20):
-            self.hands.apply(Command())
-        self.assertEqual(sum(self.fake.sent), 2000)
-        self.hands.apply(Command(turn=1000))
+        self.assertEqual(self.fake.sent, [200] * 10)        # ничего не остаётся на потом: бот считает поворот сделанным
+        self.fake.sent.clear()
+        self.hands.apply(Command(turn=-130.2))
+        self.assertEqual(self.fake.sent, [-200, -60])
         self.hands.release()
         self.fake.sent.clear()
         self.hands.apply(Command())

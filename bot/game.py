@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 SCAN = {"w": 0x11, "a": 0x1E, "d": 0x20, "s": 0x1F, "1": 2, "2": 3, "e": 0x12, "shift": 0x2A, "tab": 0x0F, "enter": 0x1C}   # других клавиш бот не нажимает
-MAX_MOUSE = 200
+MAX_MOUSE = 200          # отсчётов в одном движении мыши
 
 
 class GameWindow:
@@ -136,10 +136,12 @@ class Hands:
         if command.tap and command.tap not in self.down:
             self._down(command.tap)     # отпустится на следующем шаге, примерно через 50 мс
         exact = command.turn * self.scale + self.rest
-        dx = max(-MAX_MOUSE, min(MAX_MOUSE, round(exact)))
-        self.rest = exact - dx          # не поместившееся довернём на следующих шагах
-        if dx:
+        left = round(exact)
+        self.rest = exact - left        # доля отсчёта, довернём на следующем шаге
+        while left:                     # в темноте такт длится до 0,4 с: поворот нужен весь сразу, бот уже считает его сделанным
+            dx = max(-MAX_MOUSE, min(MAX_MOUSE, left))
             self.backend.move(dx)
+            left -= dx
         return True
 
     def _down(self, name):
