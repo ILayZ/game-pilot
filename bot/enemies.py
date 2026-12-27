@@ -74,12 +74,20 @@ class Watcher:
     """Смотрит последний кадр в своём потоке. seen: (время кадра, враги)."""
     def __init__(self, detector):
         self.detector, self.seen, self.error = detector, (float("-inf"), []), None
+        self.profile, self._lock = None, threading.Lock()
         self._next, self._wake, self._stop = None, threading.Event(), False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def show(self, image, now):
-        self._next = (now, image)          # старый непросмотренный кадр не нужен
+        with self._lock:
+            if self._stop:
+                return
+            if self.profile:
+                self.profile.count("submitted")
+                if self._next is not None:
+                    self.profile.count("replaced")
+            self._next = (now, image, time.monotonic())
         self._wake.set()
 
     def _run(self):
@@ -88,16 +96,24 @@ class Watcher:
             self._wake.clear()
             if self._stop:
                 return
-            job, self._next = self._next, None
+            with self._lock:
+                job, self._next = self._next, None
             if job:
                 try:
-                    self.seen = (job[0], self.detector.look(job[1]))
+                    start = time.monotonic()
+                    result = self.detector.look(job[1])
+                    if self.profile:
+                        self.profile.add("queue", start - job[2])
+                        self.profile.add("inference", time.monotonic() - start)
+                        self.profile.count("processed")
+                    self.seen = (job[0], result)
                 except Exception as error:         # бот должен идти и без зрения
                     self.error = repr(error)
                     return
 
     def close(self) -> bool:
-        self._stop = True
+        with self._lock:
+            self._stop, self._next = True, None
         self._wake.set()
         self._thread.join(2)
         return not self._thread.is_alive()

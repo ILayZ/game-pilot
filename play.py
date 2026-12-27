@@ -28,6 +28,7 @@ from bot import scan
 from bot.reflex import ReflexObserver
 from bot.enemies import Detector, Watcher
 from bot.tracking import Tracker
+from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
 from bot.state import BotState, Scene, View
@@ -49,7 +50,7 @@ def pressed(key) -> bool:
 
 SEEN_AFTER = 0.17    # с: через столько поворот виден на экране (трансляция, замер вживую 0,11-0,19)
 SPIN = 30            # градусов за 0,2 с: кадр смазан, рамкам не верим
-EYES_EVERY = 0.2     # с: как часто показывать кадр сети, которая ищет врагов
+EYES_HZ = 5     # Гц по умолчанию до замеров на ноутбуке
 
 
 class Session:
@@ -66,7 +67,7 @@ class Session:
             recorder.reset()
             frames = None    # в этом режиме только кольцевая запись
         self.state, self.motor, self.observer = BotState(objective=objective, exit_known=bool(profile.exit_template)), Motor(profile), ReflexObserver(profile)
-        self.frames = frames        # папка для кадров, которые ушли в Gemini
+        self.frames = frames        # фоновая запись снимков сессии
         self.answers, self.busy, self.last_look = queue.Queue(), False, float("-inf")
         self.walking, self.shown = False, None
         self.guide = f"\n\nLevel guide:\n{guide}" if guide else ""
@@ -76,7 +77,9 @@ class Session:
         self.scan, self.ways = None, queue.Queue()
         self.route, self.offline = route, offline      # offline: Gemini не спрашиваем совсем
         self.follower, self.noted = None, 0.0
-        self.eyes, self.eyed, self.told = None, 0.0, float("-inf")
+        self.eyes, self.told = None, float("-inf")
+        self.cadence = Cadence(EYES_HZ)
+        self.profile_loop = self.accepted = self.frame_at = None
         if route:
             self._join_route(window.grab(), history)
         self.audio = None
@@ -104,7 +107,16 @@ class Session:
     def _dispatch(self, command):
         if self.recorder:
             self.recorder.event("command", hold=sorted(command.hold), tap=command.tap, turn=command.turn)
+        stats = self.profile_loop
+        if stats:
+            dispatch = time.monotonic()
+            stats.add("policy", dispatch - self.captured)
         ok = self.hands.apply(command)
+        if stats:
+            sent = time.monotonic()
+            stats.add("dispatch", sent - dispatch)
+            if ok and self.accepted is not None and command.hold:
+                stats.add("escape", sent - self.accepted)
         if command.turn:
             self.yaw += command.turn
             self.yaws.append((time.monotonic() + SEEN_AFTER, self.yaw))
@@ -138,6 +150,8 @@ class Session:
             self.hands.release()
         finally:
             try:
+                if self.profile_loop:
+                    self.profile_loop.finish()
                 if self.audio:
                     if not self.audio.close():
                         self.log("audio_close_timeout")
@@ -214,19 +228,25 @@ class Session:
         """Показать кадр сети и бежать назад, если впереди тот, кто гонится."""
         if not self.eyes:
             return
-        if now - self.eyed >= EYES_EVERY:
-            self.eyed = now
+        # Онлайн решение может быть принято заметно позже самого снимка.
+        captured = self.frame_at if self.frame_at is not None else now
+        if self.cadence.due(captured):
             if self.recorder:
-                self.submissions[now] = self.recorder.frame
+                self.submissions[captured] = self.recorder.frame
                 if len(self.submissions) > 64:
                     del self.submissions[next(iter(self.submissions))]
-                self.recorder.event("submit", source_time=now)
-            self.eyes.show(image, now)
+                self.recorder.event("submit", source_time=captured)
+            self.eyes.show(image, captured)
         at, enemies = self.eyes.seen
+        if self.frame_at is not None:
+            now = time.monotonic()
         chosen = None
         if at > self.last_result:
             self.last_result = at
             stale = now - at >= .6
+            if self.profile_loop:
+                self.profile_loop.add("frame_age", now - at)
+                self.profile_loop.count("stale" if stale else "fresh")
             yaw = self._yaw(at)
             turning = abs(yaw - self._yaw(at - .2)) > SPIN
             rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning, yaw)
@@ -254,6 +274,9 @@ class Session:
             self.told = at
             enemy = chosen.enemy if chosen else None
             started = enemy and self.follower.flee(now, enemy.angle)
+            if started and self.profile_loop:
+                self.accepted = now
+                self.profile_loop.count("accepted")
             if self.recorder and enemy:
                 self.recorder.event("threat", source_time=at, name=enemy.name, started=started)
             if started:
@@ -261,10 +284,7 @@ class Session:
                          place=round(self.follower.place, 1), late=round(now - at, 2), frame=self._save(image) if self.frames else None)
 
     def _save(self, image):
-        self.frames.mkdir(parents=True, exist_ok=True)
-        name = f"{len(list(self.frames.iterdir())):03d}.jpg"
-        (self.frames / name).write_bytes(cv2.imencode(".jpg", image)[1].tobytes())
-        return name
+        return self.frames.save(image)
 
     def _ask(self, image, at, objective):
         rgb = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
@@ -314,7 +334,15 @@ class Session:
             self.hands.release()
             return False
         now = time.monotonic()
+        self.frame_at = now
+        self.accepted = None
+        if self.profile_loop:
+            self.profile_loop.tick(now, TICK)
         image = self.window.grab()
+        if self.profile_loop:
+            self.captured = time.monotonic()
+            self.profile_loop.size = list(image.shape[1::-1])
+            self.profile_loop.add("capture", self.captured - now)
         if not self.window.focused():
             self.hands.release()
             return False
@@ -410,6 +438,9 @@ def main():
     a.add_argument("--record-failures", action="store_true", help="кольцевая запись, F7 сохранить")
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
+    a.add_argument("--eyes-hz", type=int, choices=(5, 10, 15), default=EYES_HZ)
+    a.add_argument("--cv-threads", type=int, choices=range(1, 33))
+    a.add_argument("--profile-loop", action="store_true", help="замер тактов по сессиям после 5 с прогрева")
     a.add_argument("--turn-test", action="store_true")
     a.add_argument("--counts-per-degree", type=float, help="чувствительность мыши (иначе из профиля), подобрать через --turn-test")
     a.add_argument("--minutes", type=float, default=4.0)
@@ -418,6 +449,8 @@ def main():
         raise SystemExit("Задайте переменную окружения GEMINI_API_KEY")
     if a.now and not a.control:
         raise SystemExit("--now работает только вместе с --control")
+    if a.cv_threads:
+        cv2.setNumThreads(a.cv_threads)
     if a.audio_cue and a.game != "fnaf":
         a.error("--audio-cue доступен только для fnaf")
     profile = load(a.game)
@@ -438,9 +471,7 @@ def main():
         if recorder:
             recorder.log(path, line)
             return
-        with path.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-        print(line, flush=True)
+        writer.log(line)
 
     deadline = None
     backend = WindowsInput(window) if a.control else NoInput()
@@ -454,6 +485,19 @@ def main():
     session = None
     history = None
     saving = False
+    writer = None if recorder else RunWriter(path)
+    profiles = []
+    def new_session(history=None):
+        current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder)
+        current.cadence = Cadence(a.eyes_hz)
+        if a.profile_loop:
+            stats = Profile(a.eyes_hz)
+            profiles.append(stats)
+            current.profile_loop = stats
+            if current.eyes:
+                current.eyes.profile = stats
+        return current
+
     try:
         if a.now:
             from drive import Drive
@@ -463,7 +507,7 @@ def main():
             if not profile.pause_template or eyes.paused(window.grab()):
                 drive.run("esc:0.08 wait:0.6")
             deadline = time.monotonic() + a.minutes * 60
-            session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, recorder=recorder)
+            session = new_session()
             if a.audio_cue:
                 session.start_audio()
             log("start", objective=a.objective)
@@ -483,7 +527,7 @@ def main():
                     session.close()
                     session = None
                 else:
-                    session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, history, recorder)
+                    session = new_session(history)
                     if a.audio_cue:
                         session.start_audio()
                     history = None
@@ -496,7 +540,12 @@ def main():
                 if manual and not saving and window.focused():
                     recorder.trigger("manual")
                 saving = manual
-            if session and not session.step():
+            if session:
+                tick_start = time.monotonic()
+                active = session.step()
+                if a.profile_loop:
+                    session.profile_loop.add("tick", time.monotonic() - tick_start)
+            if session and not active:
                 log("pause", reason=session.finished or "окно игры не впереди или время вышло")
                 if a.now:
                     break
@@ -518,6 +567,14 @@ def main():
             if recorder:                 # после паузы: пока пишем на диск, игра не должна идти
                 drained = recorder.close()
                 print("Запись завершена:", drained, "пропуски:", dict(recorder.drops), "ошибки:", list(recorder.errors))
+            if writer:
+                drained = writer.close()
+                if not drained or writer.drops or writer.errors:
+                    print("Журнал:", drained, dict(writer.drops), list(writer.errors))
+            if profiles:
+                report = path.with_suffix(".latency.json")
+                report.write_text(json.dumps([p.report() for p in profiles], indent=2), encoding="utf-8")
+                print("Замеры:", report)
         print("Остановлено, клавиши отпущены. Журнал:", path)
 
 
