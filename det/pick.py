@@ -18,13 +18,18 @@ for run, log in runs:
     cand=rng.sample(tail,min(8,len(tail)))+rng.sample(ps[5:-3],4);took=0
     for p in cand:
         dest = output / f'{run}_{p.name}'
-        if dest.exists(): continue  # не заменять уже размеченные кадры
-        im=cv2.imread(str(p))
+        ready = dest.exists()       # уже размечен: не заменяем, но учитываем
+        im=cv2.imread(str(dest if ready else p))
         if im is None: continue
         g=cv2.resize(cv2.cvtColor(im,cv2.COLOR_BGR2GRAY),(24,15)).astype(np.float32)
         s=cv2.cvtColor(im,cv2.COLOR_BGR2HSV)[...,1].mean()
         if g.mean()<6 or s<25 or not playing(cv2.resize(im,(1152,720))): continue        # чёрное, помехи
         v=(g-g.mean())/(g.std()+1)
+        if ready:
+            seen.append(v)
+            took += 1
+            if took >= 6: break
+            continue
         if any(np.abs(v-w).mean()<.22 for w in seen): continue
         if not cv2.imwrite(str(dest), im, [cv2.IMWRITE_JPEG_QUALITY, 95]):
             raise OSError(dest)

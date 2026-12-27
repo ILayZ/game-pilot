@@ -31,6 +31,30 @@ class DiscoveryTest(unittest.TestCase):
         log.write_text('\n{}\nnull\n{"over":true}\n{"frame":', encoding="utf-8")
         self.assertEqual(list(records(log)), [{}, {"over": True}])
 
+    def test_second_run_picks_nothing_new(self):
+        from contextlib import chdir
+        import runpy
+        from unittest.mock import patch
+        import cv2
+        import numpy as np
+        script = Path("det/pick.py").resolve()
+        _, log = next(discover(self.root, "2027"))
+        folder = log.with_suffix("")
+        folder.mkdir()
+        log.write_text('{"over": true}\n', encoding="utf-8")
+        rng = np.random.default_rng(0)
+        for i in range(40):
+            tiles = rng.integers(0, 256, (6, 10, 3), np.uint8)
+            tiles[..., 0] = 0                        # насыщенный цвет, как в игре
+            cv2.imwrite(str(folder / f"{i:03}.jpg"), cv2.resize(tiles, (1152, 720), interpolation=cv2.INTER_NEAREST))
+        counts = []
+        with chdir(self.root), patch("sys.argv", ["pick.py", "--runs", str(self.root)]), \
+                patch("bot.reflex.playing", return_value=True), patch("builtins.print"):
+            for _ in range(2):
+                runpy.run_path(str(script))
+                counts.append(len(list((self.root / "det/images").iterdir())))
+        self.assertEqual(counts, [6, 6])
+
     def test_existing_selection_and_corrections_are_untouched(self):
         from contextlib import chdir
         import runpy
@@ -47,8 +71,8 @@ class DiscoveryTest(unittest.TestCase):
             (folder / f"{i}.jpg").touch()
             (images / f"{run}_{i}.jpg").write_bytes(b"labelled")
         with (chdir(self.root), patch("sys.argv", ["pick.py", "--runs", str(self.root)]),
-              patch("cv2.imread") as read, patch("builtins.print")):
+              patch("cv2.imwrite") as write, patch("builtins.print")):
             runpy.run_path(str(script))
-            read.assert_not_called()
+            write.assert_not_called()
         self.assertEqual(fix.read_text(), '{"existing": []}')
         self.assertTrue(all(f.read_bytes() == b"labelled" for f in images.iterdir()))
