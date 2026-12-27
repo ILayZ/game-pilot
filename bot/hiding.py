@@ -35,7 +35,8 @@ class RouteHiding:
 
     def _hold(self, now, phase, key):
         self.phase = phase
-        self.until = now + max(.4, self.press.get(key, 0.))
+        # Small dispatch margin: the game must receive the full 0.4 s.
+        self.until = now + max(.4, self.press.get(key, 0.)) + .05
         self.deadline = self.until + CONFIRM_TIME
         self.attempts += 1
         return Command(frozenset({key}))

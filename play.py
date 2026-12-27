@@ -194,7 +194,9 @@ class Session:
             return False
         self._watch_enemies(image, now)
         if self.hiding and not f.failure:
-            command = self._hide_route(f, now)
+            # Measure the E hold from the decision, after capture/detection.
+            hide_now = time.monotonic() if self.frame_at is not None else now
+            command = self._hide_route(f, hide_now)
             if command is not None:
                 self.walking = False
                 if self.hiding.failure:
