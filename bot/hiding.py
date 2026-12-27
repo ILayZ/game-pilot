@@ -223,6 +223,15 @@ class ShelterMemory:
             except OSError:
                 self.log("hide_memory_error", time=now, node=fix.node, reason="cannot_save")
 
+    def nearby(self, f, now):
+        """A remembered nearby shelter on a fresh fix, a hint only, no command."""
+        fix, at = self.fix, self.fix_at
+        if (f.off_route or not fix or at is None or not 0 <= now - at <= PROMPT_GAP or
+                abs(fix.node - f.place) > MEMORY_NEAR):
+            return None
+        candidates = [i for i in self.nodes if abs(i - fix.node) <= MEMORY_NEAR]
+        return min(candidates, key=lambda i: (abs(i - fix.node), i)) if candidates else None
+
     def begin_escape(self, f, now):
         """Only pick a short, already taught reverse corridor, never a guess."""
         self.cancel()

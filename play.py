@@ -19,7 +19,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
-from bot.cue import Listener, loopback
+from bot.cue import DangerAlert, Listener, loopback
 from bot.game import GameWindow, Hands, NoInput, WindowsInput
 from bot.motor import Command, Motor
 from bot.policy import Do, decide
@@ -56,7 +56,7 @@ EYES_HZ = 5     # Гц по умолчанию до замеров на ноут
 
 class Session:
     """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None):
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False):
         self.profile, self.skills = profile, frozenset(profile.taps)
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
@@ -90,6 +90,8 @@ class Session:
         if route:
             self._join_route(window.grab(), history)
         self.audio = None
+        self.audio_started_at = None
+        self.alert = DangerAlert(self.log) if audio_alert and self.hiding else None
         self.slide_at, self.slide_key = float("-inf"), "d"
         if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
             self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
@@ -109,7 +111,7 @@ class Session:
             if reason:
                 self.recorder.event(kind, details=data)
                 self.recorder.trigger(reason)
-            elif kind.startswith("hide_") or kind in ("recovery_candidate", "route_recovered"):
+            elif kind.startswith(("hide_", "alert_")) or kind in ("recovery_candidate", "route_recovered"):
                 self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
@@ -135,18 +137,30 @@ class Session:
 
     def start_audio(self, source=loopback):
         if self.audio is None:
+            # F8 creates a new listener. Never act on a queued observation from
+            # before its capture session, even if it is younger than 1 second.
+            self.audio_started_at = time.monotonic()
             self.audio = Listener(source)
 
-    def _audio_events(self):
+    def _audio_events(self, react=True):
+        if self.alert:
+            self.alert.advance(time.monotonic())
         while self.audio:
             try:
                 kind, at, data = self.audio.events.get_nowait()
             except queue.Empty:
                 break
-            data.update(source_time=at, age=round(time.monotonic() - at, 4))
+            now = time.monotonic()
+            data.update(source_time=at, age=round(now - at, 4))
             self.log(kind, **data)
             if self.recorder:
                 self.recorder.event(kind, **data)
+            if kind == "audio_error":
+                self.audio_started_at = None
+                if self.alert:
+                    self.alert.end(now, "audio_error")
+            elif kind == "danger_cue" and react and self.alert and self.follower:
+                self.alert.offer(now, at, data.get("score"), self.audio_started_at)
 
     def _close_eyes(self):
         eyes, self.eyes = self.eyes, None
@@ -161,10 +175,13 @@ class Session:
             try:
                 if self.profile_loop:
                     self.profile_loop.finish()
+                if self.alert:
+                    self.alert.end(time.monotonic(), "pause")
+                self.audio_started_at = None
                 if self.audio:
                     if not self.audio.close():
                         self.log("audio_close_timeout")
-                    self._audio_events()
+                    self._audio_events(react=False)
                     self.audio = None
             finally:
                 self._close_eyes()
@@ -288,13 +305,36 @@ class Session:
         recent = chased or now - self.hide_threat_at <= THREAT_MEMORY
         eligible = chased or bool(f.search) and recent
         before = h.phase
-        command = h.step(now, f.place, reflex, eligible, threat, recent)
+        # The existing visual escape and shelter logic has priority. Sound
+        # can only offer a hide at the live prompt; no direction or search.
+        audio_eligible = False
+        if self.alert:
+            self.alert.advance(now)
+            if self.alert.active and not self.alert.spent:
+                if h.active:
+                    self.alert.spend(now, "existing_hide")
+                elif eligible or threat is True:
+                    self.alert.action(now, "visual_priority")
+                elif f.key_node is not None or f.check is not None or f.history.pending:
+                    self.alert.action(now, "press_pending")
+                else:
+                    audio_eligible = True
+                    known = self.shelters.nearby(f, now) if self.shelters else None
+                    if reflex and reflex.playing and reflex.hide_prompt and not h.blocked:
+                        self.alert.action(now, "confirm_hide_prompt", known_shelter=known)
+                    else:
+                        self.alert.action(now, "follow_route", known_shelter=known)
+        command = h.step(now, f.place, reflex, eligible or audio_eligible,
+                         threat, recent or audio_eligible)
         if command is None and self.shelters and not h.active and not h.blocked:
             command = self.shelters.seek(f, now, reflex, threat)
         if command is None:
             return None
         # Never route a shelter E press through InteractionHistory.
         if before == "idle" and h.active:
+            if self.alert and self.alert.active and not self.alert.spent:
+                self.alert.spend(now, "hide_attempt" if audio_eligible and h.phase == "enter_hold"
+                                 else "visual_hide")
             if self.shelters:
                 self.shelters.cancel()
             f.suspend_for_hide()
@@ -524,6 +564,7 @@ def main():
     a.add_argument("--route", type=Path, help="папка маршрута, записанного teach.py")
     a.add_argument("--record-failures", action="store_true", help="кольцевая запись, F7 сохранить")
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
+    a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--eyes-hz", type=int, choices=(5, 10, 15), default=EYES_HZ)
     a.add_argument("--cv-threads", type=int, choices=range(1, 33))
@@ -538,6 +579,8 @@ def main():
         raise SystemExit("--now работает только вместе с --control")
     if a.cv_threads:
         cv2.setNumThreads(a.cv_threads)
+    if a.audio_alert and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
+        a.error("--audio-alert требует --game fnaf --offline --route")
     if a.audio_cue and a.game != "fnaf":
         a.error("--audio-cue доступен только для fnaf")
     profile = load(a.game)
@@ -575,7 +618,8 @@ def main():
     writer = None if recorder else RunWriter(path)
     profiles = []
     def new_session(history=None):
-        current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder)
+        current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder,
+                          audio_alert=a.audio_alert)
         current.cadence = Cadence(a.eyes_hz)
         if a.profile_loop:
             stats = Profile(a.eyes_hz)
@@ -595,7 +639,7 @@ def main():
                 drive.run("esc:0.08 wait:0.6")
             deadline = time.monotonic() + a.minutes * 60
             session = new_session()
-            if a.audio_cue:
+            if a.audio_cue or a.audio_alert:
                 session.start_audio()
             log("start", objective=a.objective)
         while not pressed(0x78):
@@ -615,7 +659,7 @@ def main():
                     session = None
                 else:
                     session = new_session(history)
-                    if a.audio_cue:
+                    if a.audio_cue or a.audio_alert:
                         session.start_audio()
                     history = None
                 log("start" if session else "pause")

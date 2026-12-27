@@ -1,6 +1,7 @@
 """Сигнал West Arcade. Только события, без записи звука и команд движения."""
 from collections import deque
 from queue import Queue, Full
+import math
 import threading
 import time
 
@@ -112,6 +113,56 @@ class CueStream:
     def feed(self, chunk):
         """Совместимый интерфейс: только номера отсчётов, без сохранения звука."""
         return [end for end, _ in self.feed_scored(chunk)]
+
+
+ALERT_MAX_AGE, ALERT_DURATION, ALERT_COOLDOWN = 1., 20., 5.
+
+
+class DangerAlert:
+    """Opt-in, non-directional reaction budget, driven only by the session clock."""
+    def __init__(self, log):
+        self.log = log
+        self.started = self.until = None
+        self.rearm_at = float("-inf")
+        self.spent = False
+        self.last_action = None
+
+    @property
+    def active(self):
+        return self.started is not None
+
+    def advance(self, now):
+        if self.active and now >= self.until:
+            self.end(now, "expired")
+
+    def offer(self, now, at, score, session_start):
+        self.advance(now)
+        if (self.active or session_start is None or
+                not isinstance(score, (float, int)) or not math.isfinite(score) or score < LOCAL_THRESHOLD or
+                not math.isfinite(at) or not 0 <= now - at <= ALERT_MAX_AGE or
+                at < session_start or at < self.rearm_at):
+            return False
+        self.started, self.until = at, at + ALERT_DURATION
+        self.rearm_at = self.until + ALERT_COOLDOWN
+        self.spent, self.last_action = False, None
+        self.log("alert_start", time=now, source_time=at, expires=self.until, score=score)
+        return True
+
+    def action(self, now, action, **data):
+        if self.active and action != self.last_action:
+            self.last_action = action
+            self.log("alert_action", time=now, action=action, **data)
+
+    def spend(self, now, action, **data):
+        if self.active:
+            self.spent = True
+            self.action(now, action, **data)
+
+    def end(self, now, reason):
+        if self.active:
+            self.log("alert_end", time=now, source_time=self.started,
+                     reason=reason, used=self.spent)
+            self.started = self.until = None
 
 
 def loopback():
