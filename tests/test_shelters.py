@@ -1,14 +1,13 @@
 """GP-19: local, route-bound remembered shelters; no recording or network."""
-import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from bot.hiding import ShelterMemory
 from bot.route import Fix
 from bot.state import Reflex
-from tests.test_hiding import HidingTest
+from tests import test_hiding
+from tests.encounters import enemy
 from tests.test_flee import follower
 
 
@@ -45,18 +44,22 @@ class MemoryTest(unittest.TestCase):
         f = self.f
         f.fix = Fix(20, 35, 0, 1)
         f.seen_at = 9.9
+        m.observe(9.9, f.fix, False)
         f.flee(10)
         m.begin_escape(f, 10)
         self.assertEqual(m.target, 15)
         f.route.nodes[17].heading = 90
+        m.observe(9.9, f.fix, False)
         m.begin_escape(f, 10)
         self.assertIsNone(m.target)
         f.route.nodes[17].heading = 0
         f.fix = Fix(20, 15, 0, 1)
+        m.observe(9.9, f.fix, False)
         m.begin_escape(f, 10)
         self.assertIsNone(m.target)
         f.fix = Fix(20, 35, 0, 1)
         f.off_route = True
+        m.observe(9.9, f.fix, False)
         m.begin_escape(f, 10)
         self.assertIsNone(m.target)
 
@@ -65,28 +68,56 @@ class MemoryTest(unittest.TestCase):
         m.nodes.add(15)
         f = self.f
         f.fix, f.seen_at = Fix(20, 35, 0, 1), 9.9
+        m.observe(9.9, f.fix, False)
         f.flee(10)
         m.begin_escape(f, 10)
         f.turning_away = False
         f.place = 16
         self.assertIsNone(m.seek(f, 11., Reflex(11.), True))
         self.assertIsNone(m.target)
-        m.begin_escape(f, 10)
         m.target = 15
         self.assertIsNone(m.seek(f, 11., Reflex(11.), None))
         self.assertIsNone(m.target)
 
+    def test_stale_localization_never_starts_target(self):
+        m = self.memory()
+        m.nodes.add(15)
+        self.f.fix, self.f.seen_at = Fix(20, 35, 0, 1), 9.9
+        m.observe(9., self.f.fix, False)  # f.seen_at alone is insufficient
+        self.f.flee(10)
+        m.begin_escape(self.f, 10)
+        self.assertIsNone(m.target)
 
-class ShelterIntegration(HidingTest):
+    def test_two_taught_prompt_frames_seed_candidate_not_single(self):
+        import cv2
+        import numpy as np
+        from bot.reflex import ReflexObserver
+        from bot.profile import load
+        observer = ReflexObserver(load("fnaf"))
+        x0, y0, _, _ = observer.area
+        blank = np.full((720, 1152), 25, np.uint8)
+        image = blank.copy()
+        h, w = observer.template.shape
+        image[y0+4:y0+4+h, x0+4:x0+4+w] = observer.template
+        for i in (0, 12, 13):
+            self.f.route.nodes[i].image = cv2.resize(image, (576, 360), interpolation=cv2.INTER_AREA)
+        self.f.route.nodes[1].image = cv2.resize(blank, (576, 360), interpolation=cv2.INTER_AREA)
+        self.assertEqual(ShelterMemory(self.f.route, observer, self.log).nodes, {13})
+
+
+class ShelterIntegration(unittest.TestCase):
     # Reuse the real _follow entry point, but do not inherit all base tests.
+    tick = test_hiding.HidingTest.tick
+
     def setUp(self):
-        super().setUp()
+        test_hiding.HidingTest.setUp(self)
         self.session.shelters = ShelterMemory(self.f.route, None, self.session.log)
 
     def begin_seek(self):
         self.session.shelters.nodes.add(15)
         self.f.fix, self.f.seen_at = Fix(20, 35, 0, 1), 9.9
-        self.tick(10, enemies=__import__('tests.encounters', fromlist=['enemy']).enemy())
+        self.session.shelters.observe(9.9, self.f.fix, False)
+        self.tick(10, enemies=enemy())
         self.assertEqual(self.session.shelters.target, 15)
         self.f.turning_away, self.f.place = False, 16
 

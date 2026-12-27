@@ -27,7 +27,7 @@ from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver
 from bot.enemies import CHASE_SURE, Detector, Watcher
-from bot.hiding import RouteHiding, THREAT_MEMORY
+from bot.hiding import RouteHiding, ShelterMemory, THREAT_MEMORY
 from bot.tracking import Tracker
 from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
@@ -83,6 +83,7 @@ class Session:
                        and Do.HIDE in profile.taps and Do.LEAVE_HIDING in profile.taps else None)
         self.hide_threat_at = float("-inf")
         self.hide_nodes = set()
+        self.shelters = ShelterMemory(route, self.observer, self.log) if self.hiding and route else None
         self.eyes, self.told = None, float("-inf")
         self.cadence = Cadence(EYES_HZ)
         self.profile_loop = self.accepted = self.frame_at = None
@@ -216,6 +217,11 @@ class Session:
                 and f.fix.node not in self.hide_nodes):
             self.hide_nodes.add(f.fix.node)
             self.log("hide_spot_seen", time=now, node=f.fix.node, points=f.fix.points)
+        if self.shelters:
+            localized = (not (f.search or f.fleeing or f.recovery) and f.fix is not prior_fix
+                         and self.state.reflex and self.state.reflex.playing)
+            self.shelters.observe(now, f.fix if localized else None,
+                                  localized and self.state.reflex.hide_prompt)
         if recovery and f.recovery is None:
             self.log("route_recovered", node=f.fix.node, points=f.fix.points,
                      low=round(recovery.low, 1), high=round(recovery.high, 1))
@@ -276,10 +282,14 @@ class Session:
         eligible = chased or bool(f.search) and recent
         before = h.phase
         command = h.step(now, f.place, reflex, eligible, threat, recent)
+        if command is None and self.shelters and not h.active and not h.blocked:
+            command = self.shelters.seek(f, now, reflex, threat)
         if command is None:
             return None
         # Never route a shelter E press through InteractionHistory.
         if before == "idle" and h.active:
+            if self.shelters:
+                self.shelters.cancel()
             f.suspend_for_hide()
         f.at = now
         if before in ("leave_wait", "hidden") and h.phase == "idle" and not h.failure:
@@ -348,6 +358,8 @@ class Session:
             if self.recorder and enemy:
                 self.recorder.event("threat", source_time=at, name=enemy.name, started=started)
             if started:
+                if self.shelters:
+                    self.shelters.begin_escape(self.follower, now)
                 self.log("flee", name=enemy.name, sure=round(enemy.sure, 2), angle=round(enemy.angle), height=round(enemy.height, 2),
                          place=round(self.follower.place, 1), late=round(now - at, 2), frame=self._save(image) if self.frames else None)
 

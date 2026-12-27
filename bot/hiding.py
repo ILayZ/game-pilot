@@ -3,7 +3,11 @@
 Only visual prompts establish entry/exit. Detector silence is not evidence
 of safety; a fresh series of clear observations is required before early exit.
 """
+import json
+from pathlib import Path
+
 from .motor import Command
+from .route import SHARP, TURN_SPEED
 from .policy import HIDE_AT_LEAST
 
 PROMPT_STABLE = .15
@@ -152,3 +156,142 @@ class RouteHiding:
                 return self._hold(now, "leave_hold", self.leave)
             return self._fail(now, node, "exit_not_confirmed", terminal=True)
         return Command()
+
+
+# Candidates from route frames are only hints. A live, debounced prompt
+# remains mandatory for entry; no tap or route progress comes from memory.
+MEMORY_POINTS = 24
+MEMORY_NEAR = 3
+SHELTER_RANGE = 18       # at most 3.6 seconds of the taught route
+SHELTER_LOOK = 2.0       # one short look, never an open-ended search
+SHELTER_TURN = 60.0      # don't spin more than 60 degrees in an exposed spot
+
+
+class ShelterMemory:
+    """Route-bound shelter hints, conservative reverse-escape approach."""
+
+    def __init__(self, route, observer, log):
+        self.route, self.log = route, log
+        self.nodes = set()
+        self.target = self.started = self.deadline = self.last_at = None
+        self.first = self.last = self.last_node = None
+        self.fix = self.fix_at = None
+        self.path = Path(route.folder) / "hide-spots.json" if getattr(route, "folder", None) else None
+        self.signature = getattr(route, "signature", None)
+        if self.path and self.signature:
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if raw.get("route") == self.signature:
+                    self.nodes = {i for i in raw["nodes"] if type(i) is int and 0 <= i < len(route.nodes)}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        # The taught frames are small grayscale JPEGs. Use an extra strict
+        # matched prompt on two consecutive nodes, not generic E text.
+        if observer:
+            cached = getattr(route, "hide_prompt_candidates", None)
+            if cached is None:
+                cached, previous = set(), False
+                for i, node in enumerate(route.nodes):
+                    seen = node.image is not None and observer.route_hide_prompt(node.image)
+                    if seen and previous:
+                        cached.add(i)
+                    previous = seen
+                route.hide_prompt_candidates = cached
+            self.nodes.update(cached)
+
+    def observe(self, now, fix, prompt):
+        """Learn only stable visual prompts paired with strong localization."""
+        strong = (fix is not None and fix.points >= MEMORY_POINTS and .8 <= fix.scale <= 1.25)
+        self.fix, self.fix_at = (fix, now) if strong else (None, None)
+        if not prompt or not strong:
+            self.first = self.last = self.last_node = None
+            return
+        if self.last is None or now - self.last > PROMPT_GAP or abs(fix.node - self.last_node) > MEMORY_NEAR:
+            self.first = now
+        self.last, self.last_node = now, fix.node
+        if now - self.first < PROMPT_STABLE or fix.node in self.nodes:
+            return
+        if not 0 <= fix.node < len(self.route.nodes):
+            return
+        self.nodes.add(fix.node)
+        self.log("hide_spot_remembered", time=now, node=fix.node, points=fix.points)
+        if self.path and self.signature:
+            try:
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"route": self.signature, "nodes": sorted(self.nodes)}), encoding="utf-8")
+                tmp.replace(self.path)
+            except OSError:
+                self.log("hide_memory_error", time=now, node=fix.node, reason="cannot_save")
+
+    def begin_escape(self, f, now):
+        """Only pick a short, already taught reverse corridor, never a guess."""
+        self.cancel()
+        fix, at = self.fix, self.fix_at
+        self.fix = self.fix_at = None
+        if (f.off_route or not fix or at is None or not 0 <= now - at <= PROMPT_GAP or
+                abs(fix.node - f.place) > MEMORY_NEAR):
+            return
+        origin = int(f.place)
+        for i in sorted(self.nodes, reverse=True):
+            if not f.start <= i <= origin or not 1 <= origin - i <= SHELTER_RANGE:
+                continue
+            corridor = f.route.nodes[i:origin + 1]
+            # Do not reverse through an interaction or unverified corner.
+            if (any(n.tap or "w" not in n.hold for n in corridor[1:]) or
+                    any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > SHARP * 3 for n in corridor)):
+                continue
+            self.target = i
+            self.log("hide_target", time=now, node=round(f.place, 1), target=i, reason="remembered_reverse_corridor")
+            break
+
+    def cancel(self):
+        self.target = self.started = self.deadline = self.last_at = None
+        self.turned = 0.
+
+    def _abort(self, f, now, reason):
+        self.log("hide_target_failed", time=now, node=round(f.place, 1), target=self.target, reason=reason)
+        if self.started is not None:
+            # Give back the time spent looking, bounded by the fixed look budget.
+            f.flee_until += min(SHELTER_LOOK, max(0., now - self.started))
+            f.recovery.previous = None
+        self.cancel()
+
+    def seek(self, f, now, reflex, threat):
+        """GP-18 does the running; near the remembered node take one short look.
+
+        No stop/turn on unknown or visible danger. If localization fails to
+        reach this short corridor during the ordinary escape, abandon the hint.
+        """
+        if self.target is None:
+            return None
+        if not f.fleeing or f.off_route or now >= f.flee_until + SHELTER_LOOK:
+            self._abort(f, now, "escape_finished")
+            return None
+        if f.turning_away or f.place > self.target + MEMORY_NEAR:
+            return None
+        if f.place < self.target - MEMORY_NEAR:
+            self._abort(f, now, "passed")
+            return None
+        if not reflex or not reflex.playing or threat is not False:
+            self._abort(f, now, "threat_or_unknown")
+            return None
+        if self.started is None:
+            self.started, self.deadline = now, now + SHELTER_LOOK
+            self.last_at = now
+            self.log("hide_target_arrived", time=now, node=round(f.place, 1), target=self.target)
+        if now >= self.deadline:
+            self._abort(f, now, "prompt_missing")
+            return None
+        dt = max(0., min(now - self.last_at, .3))
+        self.last_at = now
+        # Observe from the original taught direction if reachable with a
+        # modest turn; don't turn back towards a chaser by 180 degrees.
+        # If we are still facing the reverse direction, simply look around
+        # that direction by at most 60 degrees in total.
+        wanted = (f.route.nodes[self.target].heading - f.heading + 180) % 360 - 180
+        limit = min(TURN_SPEED * dt, SHELTER_TURN - self.turned)
+        turn = max(-limit, min(limit, wanted))
+        self.turned += abs(turn)
+        f.heading += turn
+        f.recovery.previous = None
+        return Command(turn=turn)

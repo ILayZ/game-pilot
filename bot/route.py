@@ -178,7 +178,8 @@ class Route:
             new[key] = known[key] if key in known else make()
             return new[key]
         keys = []
-        for i, n in enumerate(json.loads((self.folder / "route.json").read_text(encoding="utf-8"))):
+        route_json = (self.folder / "route.json").read_bytes()
+        for i, n in enumerate(json.loads(route_json)):
             raw = np.fromfile(self.folder / f"{i:04d}.jpg", np.uint8)
             keys.append(hashlib.md5(raw).hexdigest())
             image = cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
@@ -189,6 +190,8 @@ class Route:
             points, descriptors = remember(keys[-1] + "p", lambda: part(0)), remember(keys[-1] + "d", lambda: part(1))
             self.nodes.append(Node(frozenset(n["hold"]), n["heading"], n.get("tap"), image, (points, descriptors if len(descriptors) else None), after=n.get("after", 0.0)))
 
+        # Bind runtime shelter memory to this exact taught route and frames.
+        self.signature = hashlib.sha256(route_json + b"".join(k.encode("ascii") for k in keys)).hexdigest()
         for i, n in enumerate(self.nodes[:-SIDE_AHEAD]):
             side = float(remember(f"{keys[i]}{keys[i + SIDE_AHEAD]}", lambda: np.float32(
                 np.nan if (b := matcher.bearing(n.features, self.nodes[i + SIDE_AHEAD].features)) is None else b)))
