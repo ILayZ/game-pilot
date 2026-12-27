@@ -6,6 +6,7 @@ import time
 import numpy as np
 
 TONES = (687, 1562, 2562, 2609, 3703)
+SHARE = .0075        # доля мощности на каждый тон. В записях игры у сигнала 0,8-1,1 %: при 1 % слышны 2 поимки из 12, так 8
 
 
 def danger(samples, rate):
@@ -21,7 +22,7 @@ def danger(samples, rate):
     # Ближайшая частота БПФ и по одному соседу с каждой стороны.
     for tone in TONES:
         k = round(tone * n / rate)
-        if power[k-1:k+2].sum() < .01 * total:
+        if power[k-1:k+2].sum() < SHARE * total:
             return False
     return True
 

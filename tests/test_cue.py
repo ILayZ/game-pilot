@@ -43,6 +43,19 @@ class CueTest(unittest.TestCase):
                 self.assertFalse(danger(signal(rate, [f]), rate))
                 self.assertFalse(danger(signal(rate, set(TONES) - {f}), rate))
 
+    def test_cue_is_heard_through_game_sound(self):
+        """В записях игры на самый слабый тон приходится 0,8-1,1 % мощности, остальное музыка и шаги."""
+        rate = 48000
+        t = np.arange(rate // 10) / rate
+        tones = sum(np.sin(2 * np.pi * f * t) for f in TONES)
+        music = 7.3 * np.sin(2 * np.pi * 110 * t) + 6.8 * np.sin(2 * np.pi * 220 * t)     # каждый тон около 0,95 %
+        self.assertTrue(danger(.01 * (tones + music), rate))
+        self.assertFalse(danger(.01 * (tones * .7 + music), rate))
+
+    def test_a_minute_of_noise_is_not_a_cue(self):
+        noise = np.random.default_rng(3).normal(scale=.1, size=60 * 16000)
+        self.assertEqual(CueStream(16000).feed(noise), [])
+
     def test_overlap_and_debounce(self):
         for rate in (44100, 48000):
             stream = CueStream(rate)
