@@ -1,6 +1,8 @@
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
+import play
 from bot.tracking import Tracker
 from tests.encounters import Frame, enemy, replay
 
@@ -44,6 +46,28 @@ class TrackingTest(unittest.TestCase):
         self.assertIsNone(self.see(.21, target(.4), turning=True).ttc)
         self.assertIsNone(self.see(.3, target(.45)).ttc)
         self.assertIsNone(self.see(.4, replace(target(.5), box=(.46, 0, .54, .5))).ttc)
+
+    def test_steering_does_not_reset_the_track(self):
+        """Бот подруливает почти каждый такт: враг съезжает в кадре, но это тот же враг и он приближается."""
+        yaw, rows = 0, []
+        for i, h in enumerate([.17, .24, .33, .45]):
+            rows.append(self.see(i * .25, target(h, 30 - yaw), yaw=yaw))
+            yaw += 14
+        self.assertEqual({r.id for r in rows}, {1})
+        self.assertGreater(rows[-1].ttc, 0)
+
+    def test_camera_rotation_is_not_a_moving_enemy(self):
+        self.see(0, target(.2, 0))
+        self.assertNotEqual(self.see(.2, target(.25, 0), yaw=40).id, 1)     # там же в кадре, но в другой стороне
+
+    def test_session_keeps_the_track_while_steering(self):
+        frames = [Frame(0, (target(.08),)), Frame(200, (target(.11),)), Frame(400, (target(.17, score=.6),))]
+        real = play.Follower.step
+        def steer(follower, gray, now, delay=.12):
+            command = real(follower, gray, now)
+            return command if follower.fleeing else play.Command(command.hold, None, 1.0)
+        with patch.object(play.Follower, "step", steer):
+            self.assertEqual(replay(frames)[-1].mode, "escape")
 
     def test_stationary_and_receding(self):
         for i, h in enumerate([.4, .4, .4, .39, .33, .29]):

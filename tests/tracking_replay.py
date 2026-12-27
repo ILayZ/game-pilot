@@ -11,7 +11,7 @@ class SingleFrame:
     def __init__(self, names):
         self.names = names
 
-    def update(self, at, enemies, turning):
+    def update(self, at, enemies, turning=False, yaw=0.):
         chosen = chaser(enemies, self.names)
         return [SimpleNamespace(enemy=e, accepted=e is chosen, angle=e.angle, id=None, ttc=None,
                                 reason=rejected(e, self.names) or "strict") for e in enemies]

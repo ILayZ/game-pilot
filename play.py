@@ -12,6 +12,7 @@ F8 в окне игры: старт и пауза. F9: выход. Потеря 
 Кадры окна игры уходят в Gemini: закройте уведомления поверх игры.
 """
 import argparse, ctypes, json, os, queue, threading, time
+from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
@@ -45,6 +46,8 @@ def pressed(key) -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8001)
 
 
+SEEN_AFTER = 0.17    # с: через столько поворот виден на экране (трансляция, замер вживую 0,11-0,19)
+SPIN = 30            # градусов за 0,2 с: кадр смазан, рамкам не верим
 EYES_EVERY = 0.2     # с: как часто показывать кадр сети, которая ищет врагов
 
 
@@ -55,7 +58,8 @@ class Session:
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
         self.submissions = {}
-        self.last_result = self.turn_until = float("-inf")
+        self.last_result = float("-inf")
+        self.yaw, self.yaws = 0.0, deque([(float("-inf"), 0.0)], maxlen=64)     # (когда поворот виден на экране, сумма градусов)
         self.tracker = Tracker(profile.chasers)
         if recorder:
             recorder.reset()
@@ -100,7 +104,8 @@ class Session:
             self.recorder.event("command", hold=sorted(command.hold), tap=command.tap, turn=command.turn)
         ok = self.hands.apply(command)
         if command.turn:
-            self.turn_until = time.monotonic() + .15
+            self.yaw += command.turn
+            self.yaws.append((time.monotonic() + SEEN_AFTER, self.yaw))
         if self.recorder:
             self.recorder.event("dispatch", ok=ok, down=sorted(self.hands.down))
         return ok
@@ -174,6 +179,10 @@ class Session:
                 return False
         return self._dispatch(command)
 
+    def _yaw(self, at):
+        """Куда повёрнута камера на кадре, снятом в момент at."""
+        return next(turn for seen, turn in reversed(self.yaws) if seen <= at or seen == self.yaws[0][0])
+
     def _watch_enemies(self, image, now):
         """Показать кадр сети и бежать назад, если впереди тот, кто гонится."""
         if not self.eyes:
@@ -191,8 +200,9 @@ class Session:
         if at > self.last_result:
             self.last_result = at
             stale = now - at >= .6
-            turning = at <= self.turn_until
-            rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning)
+            yaw = self._yaw(at)
+            turning = abs(yaw - self._yaw(at - .2)) > SPIN
+            rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning, yaw)
             chosen = self.tracker.pick(rows)
             candidates = []
             for i, e in enumerate(enemies):
@@ -216,7 +226,7 @@ class Session:
         elif at > self.told and now - at < 0.6:
             self.told = at
             enemy = chosen.enemy if chosen else None
-            started = enemy and self.follower.flee(now, chosen.angle)
+            started = enemy and self.follower.flee(now, enemy.angle)
             if self.recorder and enemy:
                 self.recorder.event("threat", source_time=at, name=enemy.name, started=started)
             if started:
