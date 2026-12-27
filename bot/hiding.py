@@ -12,6 +12,7 @@ CONFIRM_TIME = 2.5
 MAX_TRIES = 2
 MAX_HIDDEN = 30.0
 CLEAR_TIME = 1.0
+OUT_TIME = 1.0     # the exit prompt stayed on every recorded frame inside, so this long without it means outside
 THREAT_MEMORY = 5.0
 
 
@@ -44,8 +45,15 @@ class RouteHiding:
     def _entered(self, now, node, reason):
         self.phase, self.hidden_at = "hidden", now
         self.attempts = 0
-        self.clear_since = self.clear_last = None
+        self.clear_since = self.clear_last = self.gone_since = None
         self._emit("hide_entered", now, node, reason)
+
+    def _left(self, now, node, reason):
+        self._emit("hide_left", now, node, reason)
+        self.phase = "idle"
+        self.first = self.last = None
+        self.blocked = True
+        return Command()
 
     def _fail(self, now, node, reason, terminal=False):
         self._emit("hide_failed", now, node, reason, attempts=self.attempts)
@@ -100,10 +108,16 @@ class RouteHiding:
             elif now >= self.deadline:
                 if self.attempts < MAX_TRIES and prompt:
                     return self._hold(now, "enter_hold", self.enter)
-                return self._fail(now, node, "entry_not_confirmed", terminal=not playing)
+                return self._fail(now, node, "entry_not_confirmed")
             return Command()
 
         if self.phase == "hidden":
+            if not playing or inside:
+                self.gone_since = None
+            elif self.gone_since is None:
+                self.gone_since = now
+            elif now - self.gone_since >= OUT_TIME:
+                return self._left(now, node, "exit_prompt_lost")
             if playing and threat is False and inside:
                 if self.clear_last is None or now - self.clear_last > PROMPT_GAP:
                     self.clear_since = now
@@ -129,11 +143,7 @@ class RouteHiding:
                 self.gone_since = now
             self.gone_last = now
             if now - self.gone_since >= PROMPT_STABLE:
-                self._emit("hide_left", now, node, "exit_prompt_gone")
-                self.phase = "idle"
-                self.first = self.last = None
-                self.blocked = True
-                return Command()
+                return self._left(now, node, "exit_prompt_gone")
         else:
             self.gone_since = self.gone_last = None
         if now >= self.deadline:

@@ -1,10 +1,12 @@
 """GP-19: synthetic offline route escape; no game frames or network."""
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import play
 from bot.game import Hands
+from bot.hiding import THREAT_MEMORY
 from bot.profile import load
 from bot.state import Reflex
 from tests.encounters import DetectorFeed, enemy
@@ -22,6 +24,8 @@ class HidingTest(unittest.TestCase):
                                     lambda kind, **data: self.events.append((kind, data)),
                                     offline=True)
         self.f = self.session.follower = follower()
+        self.f.route.matcher = SimpleNamespace(features=lambda _: (None, None))      # nothing is recognised
+        self.f.route.locate = lambda *_: None
         self.session.eyes = DetectorFeed()
         self.addCleanup(self.session.close)
 
@@ -56,6 +60,65 @@ class HidingTest(unittest.TestCase):
         for t, prompt in [(10.2, False), (10.4, True), (10.6, False)]:
             self.assertNotIn("e", self.tick(t, hide=prompt, enemies=enemy())[1])
         self.assertNotIn("hide_start", [k for k, _ in self.events])
+
+    def test_prompt_during_recovery_after_the_threat_is_gone(self):
+        """Run 204343, 27 Dec 2026: the chase ended ~10 s before the bot stood at a stroller, still lost."""
+        self.tick(10., enemies=enemy())
+        t = 10.
+        while self.f.fleeing or not self.f.search:
+            t += .2
+            self.tick(t)
+            self.assertLess(t, 25)
+        self.assertGreater(t - 10, THREAT_MEMORY)
+        self.tick(t + .2, hide=True)
+        self.assertEqual(self.tick(t + .4, hide=True)[1], {"e"})
+
+    def test_lost_beside_a_guard_hides_without_a_chase(self):
+        """Run 202308, 27 Dec 2026: lost after a guard, no escape was ever started."""
+        self.f.search = 1
+        self.f.look_at = 10.
+        self.tick(10., hide=True, enemies=enemy("guard"))
+        self.assertFalse(self.f.fleeing or self.f.recovery)
+        self.assertEqual(self.tick(10.2, hide=True, enemies=enemy("guard"))[1], {"e"})
+
+    def test_lost_without_a_threat_does_not_hide(self):
+        self.f.search = 1
+        self.f.look_at = 10.
+        for t in (10., 10.2, 10.4):
+            self.assertNotIn("e", self.tick(t, hide=True)[1])
+        self.assertFalse(self.session.hiding.active)
+
+    def test_dark_frame_after_a_failed_entry_continues_the_escape(self):
+        self.tick(10., hide=True, enemies=enemy())
+        self.tick(10.2, hide=True, enemies=enemy())
+        self.tick(10.7, hide=True)
+        self.assertTrue(self.tick(13.2, playing=False)[0])
+        self.assertEqual(self.session.hiding.phase, "idle")
+        self.assertTrue(self.tick(13.4)[1])
+        self.assertIsNone(self.session.finished)
+
+    def test_pushed_out_does_not_wait_in_the_open(self):
+        self.enter()
+        for t in (11.1, 11.3, 11.5):              # menu or static tells nothing
+            self.tick(t, playing=False)
+        self.assertEqual(self.session.hiding.phase, "hidden")
+        for i in range(8):
+            self.tick(11.7 + .2 * i)
+        self.assertEqual(self.session.hiding.phase, "idle")
+        self.assertTrue(self.f.recovery)
+        self.assertIn(("hide_left", "exit_prompt_lost"), [(k, d.get("reason")) for k, d in self.events])
+
+    def test_button_answer_that_arrives_while_hiding_counts(self):
+        self.f.route.nodes[20].tap = "e"
+        self.f.history.pending.add(20)
+        self.f.success = lambda gray: int(gray[0, 0] > 250)
+        self.f.asked = 20
+        self.enter()
+        self.assertEqual(self.f.history.confirmed, set())
+        self.window.image[:] = 255
+        self.tick(11.1, exit=True)
+        self.assertEqual((self.f.history.pending, self.f.history.confirmed), (set(), {20}))
+        self.assertIn("interaction_confirmed", [k for k, _ in self.events])
 
     def test_no_threat_or_template(self):
         from unittest.mock import Mock
@@ -183,7 +246,6 @@ class HidingTest(unittest.TestCase):
 
     def test_confirmed_exit_relocalizes_without_skipping_pending(self):
         from bot.route import ENOUGH, Fix
-        from types import SimpleNamespace
         self.f.route.nodes[25].tap = "e"
         self.f.history.pending.add(25)
         self.enter()

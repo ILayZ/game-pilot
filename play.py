@@ -193,19 +193,21 @@ class Session:
             self.follower, self.finished = None, "игра окончена"
             return False
         self._watch_enemies(image, now)
+        known = set(f.history.confirmed)
         if self.hiding and not f.failure:
             # Measure the E hold from the decision, after capture/detection.
             hide_now = time.monotonic() if self.frame_at is not None else now
             command = self._hide_route(f, hide_now)
             if command is not None:
                 self.walking = False
+                f.listen(small(image))
+                self._log_confirmed(f, known)
                 if self.hiding.failure:
                     self.hands.release()
                     self.finished = self.hiding.failure
                     return False
                 return self._dispatch(command)
         recovery = f.recovery
-        known = set(f.history.confirmed)
         prior_fix = f.fix
         command = f.step(small(image), now)
         if (self.hiding and self.state.reflex and self.state.reflex.playing
@@ -217,8 +219,7 @@ class Session:
         if recovery and f.recovery is None:
             self.log("route_recovered", node=f.fix.node, points=f.fix.points,
                      low=round(recovery.low, 1), high=round(recovery.high, 1))
-        for node in sorted(f.history.confirmed - known):
-            self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0))
+        self._log_confirmed(f, known)
         if self.recorder:
             self.recorder.event("route", place=f.place, heading=f.heading, search=f.search, fleeing=f.fleeing,
                                 fix=None if not f.fix else dict(node=f.fix.node, points=f.fix.points,
@@ -253,6 +254,10 @@ class Session:
                 return False
         return self._dispatch(command)
 
+    def _log_confirmed(self, f, known):
+        for node in sorted(f.history.confirmed - known):
+            self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0))
+
     def _hide_route(self, f, now):
         h = self.hiding
         # Fresh detector result only. Unknown is never counted as clear.
@@ -264,19 +269,20 @@ class Session:
                 if threat:
                     self.hide_threat_at = at
         reflex = self.state.reflex
-        eligible = f.fleeing or f.recovery is not None
+        # A recovery only follows a chase, so it is a threat by itself. A plain
+        # search counts only while an enemy or a guard was seen recently.
+        chased = f.fleeing or f.recovery is not None
+        recent = chased or now - self.hide_threat_at <= THREAT_MEMORY
+        eligible = chased or bool(f.search) and recent
         before = h.phase
-        command = h.step(now, f.place, reflex, eligible, threat,
-                         now - self.hide_threat_at <= THREAT_MEMORY or
-                         f.fleeing and now < f.flee_until)
+        command = h.step(now, f.place, reflex, eligible, threat, recent)
         if command is None:
             return None
-        # Never route a shelter E press through InteractionHistory. Do not
-        # count interrupted route input or its later UI banner as shelter input.
+        # Never route a shelter E press through InteractionHistory.
         if before == "idle" and h.active:
             f.suspend_for_hide()
         f.at = now
-        if before == "leave_wait" and h.phase == "idle" and not h.failure:
+        if before in ("leave_wait", "hidden") and h.phase == "idle" and not h.failure:
             f.recover_after_hide(now)
         elif before == "enter_wait" and h.phase == "idle" and not h.failure:
             f.resume_failed_hide(now)

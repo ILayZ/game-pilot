@@ -549,10 +549,15 @@ class Follower:
         self.dodge_until = self.over_until = 0.0
         return True
 
+    def listen(self, gray):
+        """The game may answer a route button while we are already hiding."""
+        if self.asked is not None:
+            self._listen(gray)
+
     def suspend_for_hide(self):
-        """Keep pending actions, but discard partially executed input and stale UI."""
+        """Keep pending actions and the awaited answer, but discard partially executed input."""
         self.key_until, self.key, self.key_node = 0., None, None
-        self.check, self.asked, self.blind_tap = None, None, None
+        self.check, self.blind_tap = None, None
         self.reach_node = -1
         self.turns.clear()
         if self.recovery:
@@ -573,6 +578,8 @@ class Follower:
             self.flee_until = now + FLEE
         elif self.recovery:
             self.recover_after_hide(now)
+        else:
+            self.look_at = self.seen_at = self.best_at = now
 
     def _flee(self, now, dt):
         nodes, run = self.route.nodes, now < self.flee_until
