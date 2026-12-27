@@ -131,6 +131,14 @@ class BannerTest(unittest.TestCase):
 
 
 class SessionTest(unittest.TestCase):
+    def test_confirmed_press_is_logged_once(self):
+        def confirmed(follower, gray, now, delay=.12):
+            follower.history.confirmed.add(1)
+            return SimpleNamespace(hold=frozenset(), tap=None, turn=0)
+        with unittest.mock.patch.object(Follower, "step", confirmed):
+            trace = encounters.replay([encounters.Frame(0), encounters.Frame(50), encounters.Frame(100)])
+        self.assertEqual(sum(list(step.events).count("interaction_confirmed") for step in trace), 1)
+
     def test_failure_ends_the_run_with_keys_released(self):
         def broken(follower, gray, now, delay=.12):
             follower.failure = "нажатие в узле 1 не сработало"
