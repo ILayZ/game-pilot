@@ -30,7 +30,8 @@ class Profile:
     over_template: Path | None = None       # надпись на экране проигрыша
     over_area: tuple | None = None
     done_template: Path | None = None       # надпись, которой игра отвечает на сработавшую кнопку: штрихи (TOPHAT 7x7) на кадре 576x360
-    done_area: tuple | None = None
+    done_area: tuple | None = None          # где она появляется
+    done_corner: tuple | None = None        # куда потом уезжает
     fov: float = 90.0                       # угол обзора по горизонтали, градусы (FNAF измерен: 90)
     overlay: tuple = ()                     # доли кадра (x0, y0, x1, y1), которые не часть мира: руки, надписи
     hint: tuple | None = None               # доли кадра: где игра пишет подсказку «нажмите E»

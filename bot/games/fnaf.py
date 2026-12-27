@@ -29,7 +29,7 @@ PROFILE = Profile(
     exit_template=GAMES / "fnaf_exit.png", exit_area=(150, 65, 290, 130),      # от 0.80 против 0.59
     pause_template=GAMES / "fnaf_pause.png", pause_area=(470, 120, 680, 210),
     over_template=GAMES / "fnaf_over.png", over_area=(349, 142, 803, 238),   # «Игра окончена»
-    done_template=GAMES / "fnaf_done.png", done_area=(200, 62, 376, 106),   # «Задание обновлено»: от 0.75 против 0.58
+    done_template=GAMES / "fnaf_done.png", done_area=(200, 62, 376, 106), done_corner=(34, 11, 182, 45),   # «Задание обновлено»: от 0.75 против 0.58
     overlay=((0, 0, .4, .18), (0, .62, .36, 1), (0, .72, 1, 1), (.8, .25, 1, .72)),   # задание, рука, субтитры и бег, заряд
     hint=(.36, .655, .64, .715),         # «Нажать E Нажать кнопку»
     messages=((.28, .08, .72, .36),),      # «Задание обновлено»
