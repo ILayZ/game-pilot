@@ -24,7 +24,8 @@ from bot.policy import Do, decide
 from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver
-from bot.enemies import Detector, Watcher, chaser, rejected
+from bot.enemies import Detector, Watcher
+from bot.tracking import Tracker
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
 from bot.state import BotState, Scene, View
@@ -54,7 +55,8 @@ class Session:
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
         self.submissions = {}
-        self.last_result = float("-inf")
+        self.last_result = self.turn_until = float("-inf")
+        self.tracker = Tracker(profile.chasers)
         if recorder:
             recorder.reset()
             frames = None    # в этом режиме только кольцевая запись
@@ -97,6 +99,8 @@ class Session:
         if self.recorder:
             self.recorder.event("command", hold=sorted(command.hold), tap=command.tap, turn=command.turn)
         ok = self.hands.apply(command)
+        if command.turn:
+            self.turn_until = time.monotonic() + .15
         if self.recorder:
             self.recorder.event("dispatch", ok=ok, down=sorted(self.hands.down))
         return ok
@@ -183,18 +187,27 @@ class Session:
                 self.recorder.event("submit", source_time=now)
             self.eyes.show(image, now)
         at, enemies = self.eyes.seen
-        if self.recorder and at > self.last_result:
+        chosen = None
+        if at > self.last_result:
             self.last_result = at
-            chosen = chaser(enemies, self.profile.chasers)
+            stale = now - at >= .6
+            turning = at <= self.turn_until
+            rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning)
+            chosen = self.tracker.pick(rows)
             candidates = []
-            for e in enemies:
-                reason = rejected(e, self.profile.chasers)
-                if reason is None and e is not chosen:
-                    reason = "lower_rank"
+            for i, e in enumerate(enemies):
+                row = rows[i] if rows else None
+                reason = "stale" if stale else "detector_error"
+                if row:
+                    reason = None if row is chosen else "lower_rank" if row.accepted else row.reason
                 candidates.append(dict(name=e.name, score=e.sure, angle=e.angle, height=e.height,
-                                       box=e.box, rejected=reason))
-            self.recorder.event("result", source_frame=self.submissions.pop(at, None),
-                                source_time=at, age=now-at, stale=now-at >= .6, candidates=candidates)
+                                       box=e.box, rejected=reason, track=row.id if row else None,
+                                       decision=row.reason if row else reason, ttc=row.ttc if row else None))
+            if self.recorder:
+                self.recorder.event("result", source_frame=self.submissions.pop(at, None),
+                                    source_time=at, age=now-at, stale=stale, turning=turning, candidates=candidates)
+            elif candidates:
+                self.log("tracks", source_time=at, turning=turning, candidates=candidates)
         if self.eyes.error:
             if self.recorder:
                 self.recorder.event("detector_error", error=self.eyes.error)
@@ -202,8 +215,8 @@ class Session:
             self._close_eyes()
         elif at > self.told and now - at < 0.6:
             self.told = at
-            enemy = chaser(enemies, self.profile.chasers)
-            started = enemy and self.follower.flee(now, enemy.angle)
+            enemy = chosen.enemy if chosen else None
+            started = enemy and self.follower.flee(now, chosen.angle)
             if self.recorder and enemy:
                 self.recorder.event("threat", source_time=at, name=enemy.name, started=started)
             if started:
