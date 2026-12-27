@@ -6,6 +6,7 @@ from .state import Reflex
 
 SIZE = (1152, 720)               # к этому размеру приводится любой кадр
 PROMPT_SCORE = 0.7               # на записях: с подсказкой от 0.93, без неё до 0.46
+DONE_SCORE = 0.65      # надпись об успехе: на записях от 0.75, без неё до 0.58
 STILL = 0.14                     # разница кадров 64x40 без учёта яркости. Вживую: у стены до 0.09, на ходу от 0.23
 STILL_GAP = 0.3                  # с: между сравниваемыми кадрами
 STUCK_AFTER = 1.2                # с: идём вперёд, а картинка стоит
@@ -33,6 +34,7 @@ class ReflexObserver:
         self.exit_area, self.exit_template = profile.exit_area, self._load(profile.exit_template)
         self.pause_area, self.pause_template = profile.pause_area, self._load(profile.pause_template)
         self.over_area, self.over_template = profile.over_area, self._load(profile.over_template)
+        self.done_area, self.done_template = profile.done_area, self._load(profile.done_template)
         self.anchor = None        # (время, маленький кадр)
         self.still_since = None
         self.stuck_since = None
@@ -62,6 +64,12 @@ class ReflexObserver:
     def over(self, image):
         """Проиграли: на экране надпись о конце игры."""
         return self._found(image, self.over_template, self.over_area)
+
+    def done(self, gray) -> bool:
+        """Игра ответила на нажатие. gray: серый кадр 576x360, как у маршрута."""
+        x0, y0, x1, y1 = self.done_area
+        text = cv2.morphologyEx(gray[y0:y1, x0:x1], cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8))
+        return bool(cv2.matchTemplate(text, self.done_template, cv2.TM_CCOEFF_NORMED).max() >= DONE_SCORE)
 
     def observe(self, image, at: float, walking: bool) -> Reflex:
         """image: BGR без рамки окна. walking: бот сейчас держит «вперёд» и не поворачивает."""

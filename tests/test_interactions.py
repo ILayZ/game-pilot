@@ -1,111 +1,146 @@
-import json
-import tempfile
+"""Нажатие считается сделанным, только когда на него ответила игра."""
 import unittest
-from pathlib import Path
+import unittest.mock
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import cv2
 import numpy as np
 
-from bot.route import Follower, Node, TAP_WAIT
-from bot.interactions import Evidence, load_rules
+from bot.profile import load
+from bot.reflex import ReflexObserver
+from bot.route import CONFIRM, TAP_WAIT, TRIES, Follower, Node
+from tests import encounters
+
+QUIET, TOLD = np.zeros((36, 58), np.uint8), np.full((36, 58), 255, np.uint8)     # ответа нет; ответ на экране
 
 
-def pair(kind):
-    pre = np.random.default_rng(42).integers(50, 180, (360, 576), dtype=np.uint8)
-    post = pre.copy()
-    pre[100:160, 200:260] = 50
-    region = post[100:160, 200:260]
-    if kind == "breaker":
-        region[35:55] = 230
-    elif kind == "door":
-        region[:, 10:50] = 5
-    else:
-        region[5:25, 5:55] = 220
-    return pre, post
+def follower(prompted=True, history=None):
+    route = history.route if history else SimpleNamespace(
+        nodes=[Node(frozenset({"w"}), 0, "e" if i == 1 else None) for i in range(12)],
+        now=(None, True), locate=lambda *_: None, drift=lambda _: None,
+        matcher=SimpleNamespace(prompts=lambda _: True, prompted=lambda *_: prompted, compare=lambda *_: None))
+    return Follower(route, {"e": .4}, start=1, history=history, success=lambda gray: gray[0, 0] > 0)
 
 
 class InteractionTest(unittest.TestCase):
-    def make(self, kind="breaker"):
-        before, after = pair(kind)
-        matcher = SimpleNamespace(prompted=Mock(return_value=True), prompts=lambda _: True,
-                                  compare=lambda *_: None)
-        rule = Evidence(kind, before, after, (200, 100, 260, 160), (10, 10, 80, 80))
-        r = SimpleNamespace(nodes=[Node(frozenset(), 0, "e", before)], matcher=matcher,
-                            now=(None, True), locate=lambda *_: None, interactions={0: rule})
-        return Follower(r, {"e": .4}, start=0), before, after
+    def test_moves_on_only_after_the_answer(self):
+        f = follower()
+        self.assertEqual(f.step(QUIET, 0).hold, {"e"})
+        for t in (.5, 1.0, 1.5):
+            self.assertFalse(f.step(QUIET, t).hold)          # стоим и ждём
+            self.assertEqual((f.history.pending, f.history.confirmed), ({1}, set()))
+        f.step(TOLD, 1.6)
+        self.assertEqual((f.history.pending, f.history.confirmed), (set(), {1}))
+        self.assertIn("w", f.step(TOLD, 1.7).hold)
 
-    def test_delayed_and_duplicate_feedback(self):
-        for kind in ("breaker", "door", "dj"):
-            with self.subTest(kind=kind):
-                f, pre, post = self.make(kind)
-                self.assertEqual(f.step(pre, 0).hold, {"e"})
-                self.assertEqual(f.step(post, .3).hold, {"e"})
-                self.assertFalse(f.step(pre, .41).hold)
-                self.assertEqual(f.history.pending, {0})
-                self.assertFalse(f.done)
-                f.step(post, .41)
-                self.assertFalse(f.history.confirmed)
-                f.step(post, .7)
-                self.assertEqual(f.history.confirmed, {0})
-                self.assertFalse(f.history.pending)
-                self.assertNotIn("e", f.step(post, .9).hold)
-                self.assertTrue(f.done)
-
-    def test_no_prompt_never_presses_blindly(self):
-        f, pre, _ = self.make()
-        f.route.matcher.prompted.return_value = False
-        for t in (0, TAP_WAIT + .1):
-            self.assertNotIn("e", f.step(pre, t).hold)
-        self.assertTrue(f.failure)
-        self.assertEqual(f.history.pending, {0})
-        self.assertFalse(f.done)
-
-    def test_ignored_input_exhausts_retries(self):
-        f, pre, _ = self.make()
-        presses = 0
-        for i in range(150):
-            cmd = f.step(pre, i * .5)
-            presses += int("e" in cmd.hold)
+    def test_ignored_press_is_repeated_and_then_reported(self):
+        f, presses, held = follower(), 0, False
+        for i in range(1000):
+            hold = f.step(QUIET, i * .05).hold
+            presses, held = presses + ("e" in hold and not held), "e" in hold
             if f.failure:
                 break
-        self.assertEqual(presses, 3)
-        self.assertFalse(cmd.hold)
-        self.assertIn("breaker", f.failure)
-        self.assertEqual(f.history.pending, {0})
-        self.assertFalse(f.done)
+        self.assertEqual(presses, TRIES)
+        self.assertFalse(hold)
+        self.assertIn("1", f.failure)
+        self.assertEqual((f.history.pending, f.history.confirmed), ({1}, set()))
 
-    def test_camera_motion_wrong_target_and_prompt_loss(self):
-        f, pre, post = self.make()
-        f.step(pre, 0)
-        f.step(pre, .5)
-        f.route.matcher.prompted.return_value = False
-        moved = post.copy()
-        moved[:90] = 0
-        for i, frame in enumerate([pre, moved, pair("dj")[1]], 1):
-            f.step(frame, .5 + i * .1)
-            self.assertFalse(f.history.confirmed)
-            self.assertFalse(f.done)
+    def test_second_press_can_succeed(self):
+        f = follower()
+        f.step(QUIET, 0)
+        f.step(QUIET, .5)
+        self.assertIn("e", f.step(QUIET, .4 + CONFIRM + .1).hold)
+        f.step(TOLD, 4)
+        self.assertEqual(f.history.confirmed, {1})
+        self.assertIsNone(f.failure)
 
-    def test_escape_interrupts_hold_or_verification(self):
-        for t in (.2, .8):
-            f, pre, post = self.make()
-            f.step(pre, 0)
-            if t > .4:
-                f.step(pre, .5)
-            self.assertTrue(f.flee(t))
-            self.assertNotIn("e", f.step(post, t).hold)
-            self.assertEqual(f.history.pending, {0})
-            self.assertFalse(f.history.confirmed)
+    def test_old_banner_does_not_count(self):
+        f = follower()
+        f.step(TOLD, 0)
+        f.step(TOLD, .5)
+        f.step(QUIET, 1)
+        self.assertFalse(f.history.confirmed)
+        f.step(TOLD, 1.5)
+        self.assertEqual(f.history.confirmed, {1})
 
-    def test_load_local_pair(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            pre, post = pair("door")
-            for name, image in (("before", pre), ("after", post)):
-                cv2.imencode(".png", image)[1].tofile(root / (name + ".png"))
-            cfg = {"0": {"kind": "door", "before": "before.png", "after": "after.png",
-                         "opening": [200, 100, 260, 160], "anchor": [10, 10, 80, 80]}}
-            (root / "interactions.json").write_text(json.dumps(cfg))
-            self.assertTrue(load_rules(root)[0].matches(pre, post))
+    def test_blind_press_needs_the_answer_too(self):
+        f = follower(prompted=False)
+        self.assertNotIn("e", f.step(QUIET, 0).hold)
+        self.assertIn("e", f.step(QUIET, TAP_WAIT + .1).hold)
+        f.step(QUIET, TAP_WAIT + 1)
+        self.assertEqual(f.history.pending, {1})
+        self.assertFalse(f.history.held | f.history.confirmed)
+
+    def test_escape_keeps_watching_for_the_answer(self):
+        for t in (.2, .8):                       # прервано удержание; прервано ожидание
+            for frame, confirmed in ((TOLD, {1}), (QUIET, set())):
+                f = follower()
+                f.step(QUIET, 0)
+                if t > .4:
+                    f.step(QUIET, .5)
+                self.assertTrue(f.flee(t))
+                self.assertNotIn("e", f.step(frame, t + .1).hold)
+                self.assertEqual(f.history.confirmed, confirmed)
+                self.assertEqual(f.next_tap(), 12 if confirmed else 1)
+
+    def test_escape_is_never_cut_short_by_a_failure(self):
+        f = follower()
+        f.history.tries[1] = TRIES - 1
+        f.step(QUIET, 0)
+        f.step(QUIET, .5)
+        f.flee(1)
+        self.assertTrue(f.step(QUIET, .4 + CONFIRM + .2).hold or f.fleeing)
+        self.assertIsNone(f.failure)
+
+    def test_interrupted_holds_are_not_counted(self):
+        f = follower()
+        f.gray = QUIET
+        for i in range(TRIES + 1):
+            f._press(1, i * 10)
+            f.flee(i * 10 + .1)
+        self.assertFalse(f.history.tries)
+        self.assertIsNone(f.failure)
+
+    def test_pause_keeps_the_unanswered_key(self):
+        f = follower()
+        f.step(QUIET, 0)
+        f.step(QUIET, .5)
+        self.assertEqual(follower(history=f.history).next_tap(), 1)
+
+
+class BannerTest(unittest.TestCase):
+    def setUp(self):
+        self.eyes = ReflexObserver(load("fnaf"))
+
+    def frame(self, level, text=True):
+        image = np.full((360, 576), level, np.uint8)
+        image[62:106, 300:330] = min(255, level + 60)        # за надписью бывает светлый предмет
+        if text:
+            h, w = self.eyes.done_template.shape
+            image[78:78 + h, 227:227 + w] = cv2.add(image[78:78 + h, 227:227 + w], self.eyes.done_template)
+        return image
+
+    def test_banner_on_different_backgrounds(self):
+        for level in (0, 40, 100):
+            self.assertTrue(self.eyes.done(self.frame(level)), level)
+            self.assertFalse(self.eyes.done(self.frame(level, text=False)), level)
+
+    def test_other_text_is_not_the_banner(self):
+        image = cv2.putText(self.frame(20, text=False), "Chica is here", (225, 90), cv2.FONT_HERSHEY_SIMPLEX, .5, 255, 1)
+        self.assertFalse(self.eyes.done(image))
+
+
+class SessionTest(unittest.TestCase):
+    def test_failure_ends_the_run_with_keys_released(self):
+        def broken(follower, gray, now, delay=.12):
+            follower.failure = "нажатие в узле 1 не сработало"
+            return SimpleNamespace(hold=frozenset({"w"}), tap=None, turn=0)
+        with unittest.mock.patch.object(Follower, "step", broken):
+            trace = encounters.replay([encounters.Frame(0), encounters.Frame(50)])
+        self.assertEqual(len(trace), 1)
+        self.assertEqual((trace[0].mode, trace[0].keys), ("stop", ""))
+        self.assertIn("interaction_failed", trace[0].events)
+
+
+if __name__ == "__main__":
+    unittest.main()

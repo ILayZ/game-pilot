@@ -89,7 +89,8 @@ class Session:
     def _join_route(self, image, history):
         """Найти себя на маршруте и идти по нему."""
         fix = self.route.locate(small(image))
-        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None, history)   # None: ищет себя, поворачиваясь
+        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None, history,
+                                 self.observer.done if self.profile.done_template else None)   # None: ищет себя, поворачиваясь
         if fix:
             self.follower.heading -= fix.error
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
@@ -104,9 +105,10 @@ class Session:
         self._watch_enemies(image, now)
         command = f.step(small(image), now)
         if f.failure:
-            self.hands.release()
+            self.log("interaction_failed", reason=f.failure, place=round(f.place, 1), pending=sorted(f.history.pending),
+                     frame=self._save(image) if self.frames else None)
             self.finished = f.failure
-            self.log("interaction_failed", reason=f.failure, pending=sorted(f.history.pending))
+            self.hands.release()
             return False
         self.walking = "w" in command.hold and not command.turn
         if now - self.noted >= 1 or f.done or f.lost:
@@ -116,8 +118,7 @@ class Session:
                      fleeing=f.fleeing, seen=self.eyes and [[e.name, round(e.sure, 2), round(e.angle), round(e.height, 2)] for e in self.eyes.seen[1]],
                      heading=round(f.heading), hold=sorted(command.hold), frame=name)
         if f.done or f.lost:
-            unknown = {i for i in f.history.held if self.profile.name == "fnaf" and f.route.nodes[i].tap == "e"}
-            unresolved = sorted((f.history.skipped | f.history.pending | unknown) - f.history.confirmed)
+            unresolved = sorted((f.history.skipped | f.history.pending) - f.history.confirmed)
             self.log("route_end", done=f.done and not unresolved, lost=f.lost, place=round(f.place, 1),
                      unresolved=unresolved, held=sorted(f.history.held))
             self.follower = None

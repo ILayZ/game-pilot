@@ -95,21 +95,16 @@ class RouteTest(unittest.TestCase):
             route = Route(folder, Matcher(hint=(.35, .64, .66, .72)))
         for shown_at in (4.0, 100.0):               # подсказка появилась на 4-й секунде; не появилась совсем
             follower, heading, now, pressed = Follower(route, {"e": 0.1}, start=0), 0.0, 0.0, []
-            while now < 25 and not (follower.done or follower.lost or follower.failure):
+            while now < 25 and not (follower.done or follower.lost):
                 frame = view(heading)
                 command = follower.step(hinted(frame) if now >= shown_at and not pressed else frame, now, delay=0.0)
                 heading += command.turn
                 if "e" in command.hold:
                     pressed.append(now)
                 now += 0.1
-            if shown_at > 25:
-                self.assertFalse(pressed)
-                self.assertFalse(follower.done)
-                self.assertIn(6, follower.history.pending)
-                self.assertTrue(follower.failure)
-            else:
-                self.assertTrue(follower.done)
-                self.assertGreaterEqual(pressed[0], shown_at)
+            self.assertTrue(follower.done)
+            self.assertGreaterEqual(pressed[0], min(shown_at, 8.0))
+            self.assertEqual(follower.blind_tap is not None, shown_at > 25)
 
     def test_departure_time_survives_saving(self):
         with tempfile.TemporaryDirectory() as folder:
