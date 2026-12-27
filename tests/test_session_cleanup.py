@@ -29,12 +29,12 @@ class SessionCleanup(unittest.TestCase):
     def session(self):
         return play.Session(self.profile, self.window, self.hands, self.log, route=Mock())
 
-    def run_loop(self, toggles, minutes=1):
+    def run_loop(self, toggles, minutes=1, audio=False):
         # Сброс старых нажатий, затем по одному F9 и F8 на такт.
         keys = {0x77: iter([False] + [v for t in toggles for v in ([True, False] if t else [False])]),
                 0x78: iter([False] * (len(toggles) + 1) + [True])}
         folder = self.enterContext(tempfile.TemporaryDirectory())
-        with (patch("sys.argv", ["play", "--offline", "--route", "demo", "--minutes", str(minutes)]),
+        with (patch("sys.argv", ["play", "--offline", "--route", "demo", "--minutes", str(minutes)] + (["--audio-cue"] if audio else [])),
               patch.object(play, "__file__", str(Path(folder) / "play.py")),
               patch.object(play, "load", return_value=self.profile),
               patch.object(play, "GameWindow", return_value=self.window),
@@ -115,3 +115,30 @@ class SessionCleanup(unittest.TestCase):
             session.close()
             session.close()
         self.log.assert_called_once_with("eyes_close_timeout")
+
+    def test_audio_lifecycle(self):
+        from tests.test_cue import Source
+        from bot.cue import Listener
+
+        workers = []
+
+        def start(_):
+            source = Source()
+            worker = Listener(lambda: source)
+            workers.append((worker, source))
+            self.addCleanup(worker.close)
+            return worker
+
+        with patch.object(play, "Listener", side_effect=start):
+            with patch.object(play.Session, "step", return_value=True):
+                self.run_loop([True, True] * 3, audio=True)
+                self.run_loop([True], audio=True)
+            with patch.object(play.Session, "step", side_effect=RuntimeError("step")):
+                with self.assertRaisesRegex(RuntimeError, "step"):
+                    self.run_loop([True], audio=True)
+            self.window.focused.side_effect = [True, False]
+            self.run_loop([True], audio=True)
+        self.assertEqual(len(workers), 6)
+        for worker, source in workers:
+            self.assertTrue(source.closed.is_set())
+            self.assertFalse(worker.thread.is_alive())
