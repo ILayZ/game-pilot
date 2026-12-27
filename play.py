@@ -89,7 +89,8 @@ class Session:
     def _join_route(self, image, history):
         """Найти себя на маршруте и идти по нему."""
         fix = self.route.locate(small(image))
-        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None, history)   # None: ищет себя, поворачиваясь
+        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None, history,
+                                 self.observer.done if self.profile.done_template else None)   # None: ищет себя, поворачиваясь
         if fix:
             self.follower.heading -= fix.error
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
@@ -103,6 +104,12 @@ class Session:
             return False
         self._watch_enemies(image, now)
         command = f.step(small(image), now)
+        if f.failure:
+            self.log("interaction_failed", reason=f.failure, place=round(f.place, 1), pending=sorted(f.history.pending),
+                     frame=self._save(image) if self.frames else None)
+            self.finished = f.failure
+            self.hands.release()
+            return False
         self.walking = "w" in command.hold and not command.turn
         if now - self.noted >= 1 or f.done or f.lost:
             self.noted = now
