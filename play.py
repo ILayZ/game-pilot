@@ -24,7 +24,8 @@ from bot.policy import Do, decide
 from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver
-from bot.enemies import Detector, Watcher, chaser
+from bot.enemies import Detector, Watcher, chaser, rejected
+from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
 from bot.state import BotState, Scene, View
 from bot.strategist import PASSED, SCAN_MODEL, DailyLimit, ask, describe, encode, look, model
@@ -48,9 +49,15 @@ EYES_EVERY = 0.2     # с: как часто показывать кадр се�
 
 class Session:
     """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None):
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None):
         self.profile, self.skills = profile, frozenset(profile.taps)
-        self.window, self.hands, self.log = window, hands, log
+        self.window, self.hands, self._log = window, hands, log
+        self.recorder = recorder
+        self.submissions = {}
+        self.last_result = float("-inf")
+        if recorder:
+            recorder.reset()
+            frames = None    # в этом режиме только кольцевая запись
         self.state, self.motor, self.observer = BotState(objective=objective, exit_known=bool(profile.exit_template)), Motor(profile), ReflexObserver(profile)
         self.frames = frames        # папка для кадров, которые ушли в Gemini
         self.answers, self.busy, self.last_look = queue.Queue(), False, float("-inf")
@@ -68,6 +75,31 @@ class Session:
         self.slide_at, self.slide_key = float("-inf"), "d"
         if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
             self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
+
+    def log(self, kind, **data):
+        if self.recorder:
+            reason = None
+            if kind == "route_end":
+                if data.get("over"):
+                    reason = "game_over"
+                elif data.get("lost"):
+                    reason = "lost"
+                elif data.get("unresolved"):
+                    reason = "interaction_failed"
+            elif kind == "interaction_failed":
+                reason = kind
+            if reason:
+                self.recorder.event(kind, details=data)
+                self.recorder.trigger(reason)
+        self._log(kind, **data)
+
+    def _dispatch(self, command):
+        if self.recorder:
+            self.recorder.event("command", hold=sorted(command.hold), tap=command.tap, turn=command.turn)
+        ok = self.hands.apply(command)
+        if self.recorder:
+            self.recorder.event("dispatch", ok=ok, down=sorted(self.hands.down))
+        return ok
 
     def _close_eyes(self):
         eyes, self.eyes = self.eyes, None
@@ -97,13 +129,22 @@ class Session:
     def _follow(self, image, now) -> bool:
         f = self.follower
         if self.offline and self.observer.over(image):
+            self.hands.release()
             self.log("route_end", done=False, lost=False, over=True, place=round(f.place, 1))
             self.follower, self.finished = None, "игра окончена"
-            self.hands.release()
             return False
         self._watch_enemies(image, now)
         command = f.step(small(image), now)
         self.walking = "w" in command.hold and not command.turn
+        if self.recorder:
+            self.recorder.event("route", place=f.place, heading=f.heading, search=f.search, fleeing=f.fleeing,
+                                fix=None if not f.fix else dict(node=f.fix.node, points=f.fix.points,
+                                                               error=f.fix.error, scale=f.fix.scale),
+                                holding=f.key_node, pending=sorted(f.history.pending),
+                                held=sorted(f.history.held), confirmed=sorted(f.history.confirmed),
+                                skipped=sorted(f.history.skipped), verifying=getattr(f, "verifying", None))
+        if self.offline and (f.done or f.lost):
+            self.hands.release()
         if now - self.noted >= 1 or f.done or f.lost:
             self.noted = now
             name = self._save(image) if self.frames else None
@@ -119,9 +160,8 @@ class Session:
                 self.finished = "маршрут пройден" if f.done else "потерял маршрут"
                 if f.done and unresolved:
                     self.finished = f"остались непроверенные действия: {unresolved}"
-                self.hands.release()
                 return False
-        return self.hands.apply(command)
+        return self._dispatch(command)
 
     def _watch_enemies(self, image, now):
         """Показать кадр сети и бежать назад, если впереди тот, кто гонится."""
@@ -129,15 +169,37 @@ class Session:
             return
         if now - self.eyed >= EYES_EVERY:
             self.eyed = now
+            if self.recorder:
+                self.submissions[now] = self.recorder.frame
+                if len(self.submissions) > 64:
+                    del self.submissions[next(iter(self.submissions))]
+                self.recorder.event("submit", source_time=now)
             self.eyes.show(image, now)
         at, enemies = self.eyes.seen
+        if self.recorder and at > self.last_result:
+            self.last_result = at
+            chosen = chaser(enemies, self.profile.chasers)
+            candidates = []
+            for e in enemies:
+                reason = rejected(e, self.profile.chasers)
+                if reason is None and e is not chosen:
+                    reason = "lower_rank"
+                candidates.append(dict(name=e.name, score=e.sure, angle=e.angle, height=e.height,
+                                       box=e.box, rejected=reason))
+            self.recorder.event("result", source_frame=self.submissions.pop(at, None),
+                                source_time=at, age=now-at, stale=now-at >= .6, candidates=candidates)
         if self.eyes.error:
+            if self.recorder:
+                self.recorder.event("detector_error", error=self.eyes.error)
             self.log("eyes_error", error=self.eyes.error)
             self._close_eyes()
         elif at > self.told and now - at < 0.6:
             self.told = at
             enemy = chaser(enemies, self.profile.chasers)
-            if enemy and self.follower.flee(now, enemy.angle):
+            started = enemy and self.follower.flee(now, enemy.angle)
+            if self.recorder and enemy:
+                self.recorder.event("threat", source_time=at, name=enemy.name, started=started)
+            if started:
                 self.log("flee", name=enemy.name, sure=round(enemy.sure, 2), angle=round(enemy.angle), height=round(enemy.height, 2),
                          place=round(self.follower.place, 1), late=round(now - at, 2), frame=self._save(image) if self.frames else None)
 
@@ -188,7 +250,7 @@ class Session:
                 self.log("camera", error="камера не поворачивается")
             self.scan, self.motor, self.shown = None, Motor(self.profile), None
             self.state = self.state.see(View(now, Scene.PLAY))   # путь выбран: прямо
-        return self.hands.apply(command)
+        return self._dispatch(command)
 
     def step(self) -> bool:
         if not self.window.focused():      # до снимка: иначе в кадр попадёт чужое окно
@@ -199,12 +261,17 @@ class Session:
         if not self.window.focused():
             self.hands.release()
             return False
+        if self.recorder:
+            self.recorder.capture(image)
         self.state = self.state.sense(self.observer.observe(image, now, self.walking))
         while not self.answers.empty():
             answer = self.answers.get()
             self.busy = False
             self.log("look", seconds=round(answer.seconds, 2), raw=answer.raw, error=answer.error)
             if answer.view:
+                if (self.recorder and answer.view.scene is Scene.GAMEOVER
+                        and (not self.state.view or self.state.view.scene is not Scene.GAMEOVER)):
+                    self.recorder.trigger("game_over")
                 self.state = self.state.see(answer.view)
                 self.lost = self.lost + 1 if answer.view.scene is Scene.OTHER else 0
         if self.lost >= LOST_VIEWS:
@@ -254,7 +321,7 @@ class Session:
             self.log("slide", key=self.slide_key)
         if now - self.slide_at < SLIDE and action.do in (Do.SCAN, Do.EXPLORE):
             self.walking = False
-            return self.hands.apply(Command(frozenset({"w", self.slide_key})))
+            return self._dispatch(Command(frozenset({"w", self.slide_key})))
         if action.do is Do.SCAN:
             return self._scan(image, now)
         command = self.motor.step(action, now)
@@ -264,7 +331,7 @@ class Session:
         if (action.do, action.turn) != self.shown or command.tap:
             self.shown = action.do, action.turn
             self.log("action", do=action.do.value, turn=action.turn.value, tap=command.tap)
-        return self.hands.apply(command)
+        return self._dispatch(command)
 
 
 def turn_test(hands):
@@ -282,6 +349,7 @@ def main():
     a.add_argument("--objective", help="начальное задание для Gemini")
     a.add_argument("--guide", type=Path, help="текст с ориентирами уровня, например guides/west_arcade.txt")
     a.add_argument("--route", type=Path, help="папка маршрута, записанного teach.py")
+    a.add_argument("--record-failures", action="store_true", help="кольцевая запись, F7 сохранить")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--turn-test", action="store_true")
     a.add_argument("--counts-per-degree", type=float, help="чувствительность мыши (иначе из профиля), подобрать через --turn-test")
@@ -302,20 +370,29 @@ def main():
     path.parent.mkdir(exist_ok=True)
     began = time.monotonic()
 
+    recorder = Recorder(path.with_suffix(".failures")) if a.record_failures else None
+
     def log(kind, **data):
         line = json.dumps({"t": round(time.monotonic() - began, 2), "event": kind, **data}, ensure_ascii=False)
+        if recorder:
+            recorder.log(path, line)
+            return
         with path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
         print(line, flush=True)
 
     deadline = None
-    hands = Hands(WindowsInput(window) if a.control else NoInput(),
+    backend = WindowsInput(window) if a.control else NoInput()
+    if recorder:
+        backend = RecordedInput(backend, recorder, a.control)
+    hands = Hands(backend,
                   lambda: window.focused() and time.monotonic() < deadline, scale)
     print("УПРАВЛЕНИЕ: ввод будет отправляться" if a.control else "НАБЛЮДЕНИЕ: ввода нет")
     print("Перейдите в окно игры. F8: старт и пауза, F9: выход.")
     pressed(0x77), pressed(0x78)     # сбросить старые нажатия
     session = None
     history = None
+    saving = False
     try:
         if a.now:
             from drive import Drive
@@ -325,7 +402,7 @@ def main():
             if not profile.pause_template or eyes.paused(window.grab()):
                 drive.run("esc:0.08 wait:0.6")
             deadline = time.monotonic() + a.minutes * 60
-            session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline)
+            session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, recorder=recorder)
             log("start", objective=a.objective)
         while not pressed(0x78):
             start = time.monotonic()
@@ -343,12 +420,17 @@ def main():
                     session.close()
                     session = None
                 else:
-                    session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, history)
+                    session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, history, recorder)
                     history = None
                 log("start" if session else "pause")
                 while ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000:
                     time.sleep(0.01)
                 pressed(0x77)
+            if recorder and session:
+                manual = pressed(0x76)
+                if manual and not saving and window.focused():
+                    recorder.trigger("manual")
+                saving = manual
             if session and not session.step():
                 log("pause", reason=session.finished or "окно игры не впереди или время вышло")
                 if a.now:
@@ -358,10 +440,15 @@ def main():
                 session = None
             time.sleep(max(0.005, TICK - (time.monotonic() - start)))
     finally:
-        if session:
-            session.close()
-        else:
-            hands.release()
+        try:
+            if session:
+                session.close()
+            else:
+                hands.release()
+        finally:
+            if recorder:
+                drained = recorder.close()
+                print("Запись завершена:", drained, "пропуски:", dict(recorder.drops), "ошибки:", list(recorder.errors))
         view = session.state.view if session else None
         if a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
             if not profile.pause_template or not eyes.paused(window.grab()):
