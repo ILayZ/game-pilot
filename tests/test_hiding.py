@@ -43,3 +43,162 @@ class HidingTest(unittest.TestCase):
         self.assertIn("hide_entered", [k for k, _ in self.events])
         self.assertEqual(self.f.place, 20)
         self.assertFalse(any(isinstance(i, int) for i in self.sink.sent))
+
+    def enter(self):
+        self.tick(10., hide=True, enemies=enemy())
+        self.tick(10.2, hide=True, enemies=enemy())
+        self.tick(10.7, exit=True)
+        self.tick(10.9, exit=True)
+        self.assertEqual(self.session.hiding.phase, "hidden")
+
+    def test_flicker_does_not_press(self):
+        self.tick(10., hide=True, enemies=enemy())
+        for t, prompt in [(10.2, False), (10.4, True), (10.6, False)]:
+            self.assertNotIn("e", self.tick(t, hide=prompt, enemies=enemy())[1])
+        self.assertNotIn("hide_start", [k for k, _ in self.events])
+
+    def test_no_threat_or_template(self):
+        from unittest.mock import Mock
+        self.f.step = Mock(return_value=play.Command(frozenset({"w"})))
+        self.tick(10., hide=True)
+        self.assertEqual(self.tick(10.3, hide=True)[1], {"w"})
+        self.assertFalse(self.session.hiding.active)
+        self.session.hiding = None
+        self.assertEqual(self.tick(11., hide=True, enemies=enemy())[1], {"w"})
+
+    def test_entry_retry_is_bounded_and_pending_preserved(self):
+        self.f.route.nodes[20].tap = "e"
+        self.f.history.pending.add(20)
+        self.tick(10., hide=True, enemies=enemy())
+        self.assertEqual(self.tick(10.2, hide=True, enemies=enemy())[1], {"e"})
+        self.assertEqual(self.tick(10.7, hide=True)[1], set())
+        self.assertEqual(self.tick(13.2, hide=True)[1], {"e"})
+        self.assertEqual(self.tick(13.7, hide=True)[1], set())
+        self.assertEqual(self.tick(16.2, hide=True)[1], set())
+        self.assertEqual(self.session.hiding.phase, "idle")
+        self.assertIn("hide_failed", [k for k, _ in self.events])
+        self.assertNotIn("e", self.tick(16.4, hide=True, enemies=enemy())[1])
+        self.assertEqual(self.f.history.pending, {20})
+        self.assertEqual(self.f.history.held, set())
+        self.assertEqual(self.f.history.confirmed, set())
+        self.assertEqual(self.f.history.tries, {})
+
+    def test_guard_extends_stay_then_clear_exit_and_reappearance(self):
+        self.enter()
+        for i in range(1, 66):
+            t = 10.9 + .2 * i
+            self.assertEqual(self.tick(t, exit=True, enemies=enemy("guard"))[1], set())
+        for i in range(1, 6):
+            self.assertEqual(self.tick(t + .2 * i, exit=True)[1], set())
+        now = t + 1.4
+        self.assertEqual(self.tick(now, exit=True)[1], {"e"})
+        self.assertEqual(self.tick(now + .5, exit=True)[1], set())
+        self.assertEqual(self.tick(now + .7)[1], set())
+        self.assertEqual(self.tick(now + .9)[1], set())
+        self.assertEqual(self.session.hiding.phase, "idle")
+        self.assertEqual(self.f.search, 1)
+        self.assertTrue(self.f.recovery)
+        active, keys = self.tick(now + 1.1, enemies=enemy())
+        self.assertTrue(active)
+        self.assertTrue(keys & {"a", "s", "d"})
+        self.assertTrue(self.f.fleeing)
+        self.assertIn("hide_left", [k for k, _ in self.events])
+
+    def test_hard_limit_and_failed_exit_stops_without_motion(self):
+        self.enter()
+        self.assertEqual(self.tick(40.9, exit=True, enemies=enemy())[1], {"e"})
+        self.assertEqual(self.tick(41.4, exit=True)[1], set())
+        self.assertEqual(self.tick(44.0, exit=True)[1], {"e"})
+        self.assertEqual(self.tick(44.5, exit=True)[1], set())
+        self.assertEqual(self.tick(47.0, exit=True), (False, set()))
+        self.assertEqual(self.session.finished, "exit_not_confirmed")
+
+    def test_caught_while_hidden_ends_and_releases(self):
+        self.enter()
+        self.hands.apply(play.Command(frozenset({"e"})))
+        with patch.object(self.session.observer, "over", return_value=True):
+            self.assertFalse(self.session._follow(self.window.image, 12.))
+        self.assertFalse(self.hands.down)
+        self.assertEqual(self.session.finished, "игра окончена")
+        self.assertTrue(any(k == "hide_failed" and d["reason"] == "game_over" for k, d in self.events))
+
+    def test_focus_loss_releases_and_close_releases(self):
+        self.tick(10., hide=True, enemies=enemy())
+        self.assertEqual(self.tick(10.2, hide=True, enemies=enemy())[1], {"e"})
+        self.window.front = False
+        self.assertFalse(self.session.step())
+        self.assertEqual(self.hands.down, set())
+        self.window.front = True
+        self.hands.apply(play.Command(frozenset({"e"})))
+        self.session.close()
+        self.assertEqual(self.hands.down, set())
+
+    def test_exit_requires_sustained_visible_play_not_menu(self):
+        self.enter()
+        self.tick(40.9, exit=True)
+        self.tick(41.4, exit=True)
+        self.tick(41.6, exit=False, playing=False)
+        self.tick(41.8, exit=False)
+        self.tick(42.0, exit=True)
+        self.tick(42.2, exit=False)
+        self.assertEqual(self.session.hiding.phase, "leave_wait")
+        self.tick(42.4, exit=False)
+        self.assertEqual(self.session.hiding.phase, "idle")
+
+    def test_resume_inside_without_threat(self):
+        self.assertEqual(self.tick(10., exit=True)[1], set())
+        self.assertEqual(self.session.hiding.phase, "hidden")
+        self.assertEqual(self.f.place, 20)
+
+    def test_session_step_uses_offline_visual_observations(self):
+        with patch.object(play, "time") as clock, patch.object(self.session.observer, "observe") as obs:
+            # At the real entry point, observations and enemy results have
+            # timestamps on the same monotonic clock.
+            for t, expected in [(10., set()), (10.2, {"e"})]:
+                clock.monotonic.return_value = t
+                self.session.eyes.seen = (t, enemy())
+                obs.return_value = Reflex(t, hide_prompt=True)
+                self.assertTrue(self.session.step())
+                self.assertEqual(self.hands.down, expected)
+
+    def test_profile_without_hide_template_has_no_controller(self):
+        session = play.Session(replace(self.profile, hide_template=None), self.window, self.hands,
+                               lambda *a, **k: None, offline=True)
+        self.assertIsNone(session.hiding)
+        session.close()
+
+    def test_chaser_and_detector_outage_never_count_as_clear(self):
+        self.enter()
+        for i in range(1, 66):
+            t = 10.9 + .2 * i
+            self.assertEqual(self.tick(t, exit=True, enemies=enemy())[1], set())
+        # No detector results after the last positive observation.
+        self.session.eyes = None
+        with patch.object(self.session.observer, "over", return_value=False):
+            for i in range(1, 10):
+                now = t + .2*i
+                self.session.state = self.session.state.sense(Reflex(now, exit_prompt=True))
+                self.assertTrue(self.session._follow(self.window.image, now))
+                self.assertFalse(self.hands.down)
+
+    def test_confirmed_exit_relocalizes_without_skipping_pending(self):
+        from bot.route import ENOUGH, Fix
+        from types import SimpleNamespace
+        self.f.route.nodes[25].tap = "e"
+        self.f.history.pending.add(25)
+        self.enter()
+        self.tick(40.9, exit=True)
+        self.tick(41.4, exit=True)
+        self.tick(41.6)
+        self.tick(41.8)
+        self.f.route.matcher = SimpleNamespace(features=lambda _: (None, True))
+        self.f.route.match = lambda _, span: Fix(23, ENOUGH, 0, 1) if 23 in span else None
+        for t in (42., 42.2, 42.4, 42.6):
+            self.tick(t)
+            if not self.f.search:
+                break
+        self.assertEqual(self.f.place, 23)
+        self.assertIsNone(self.f.recovery)
+        self.assertEqual(self.f.history.pending, {25})
+        self.assertEqual(self.f.next_tap(), 25)
+        self.assertIn("route_recovered", [k for k, _ in self.events])

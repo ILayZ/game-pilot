@@ -549,6 +549,31 @@ class Follower:
         self.dodge_until = self.over_until = 0.0
         return True
 
+    def suspend_for_hide(self):
+        """Keep pending actions, but discard partially executed input and stale UI."""
+        self.key_until, self.key, self.key_node = 0., None, None
+        self.check, self.asked, self.blind_tap = None, None, None
+        self.reach_node = -1
+        self.turns.clear()
+        if self.recovery:
+            self.recovery.previous = None
+
+    def recover_after_hide(self, now):
+        """A shelter changes the view; re-localize over GP-18's escape corridor."""
+        self.recovery = Recovery(self.place, self.recovery)
+        self.recovery.deadline = now + RECOVERY_LIMIT
+        self.fleeing, self.flee_until = False, 0.
+        self.search, self.look_at, self.back, self.left = 1, now, 0., 0.
+        self.off_route = True
+        self.seen_at = self.best_at = now
+
+    def resume_failed_hide(self, now):
+        """One bounded shelter attempt per recovery episode; resume the escape."""
+        if self.fleeing:
+            self.flee_until = now + FLEE
+        elif self.recovery:
+            self.recover_after_hide(now)
+
     def _flee(self, now, dt):
         nodes, run = self.route.nodes, now < self.flee_until
         self.seen_at = self.best_at = now

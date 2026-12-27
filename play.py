@@ -26,7 +26,8 @@ from bot.policy import Do, decide
 from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver
-from bot.enemies import Detector, Watcher
+from bot.enemies import CHASE_SURE, Detector, Watcher
+from bot.hiding import RouteHiding, THREAT_MEMORY
 from bot.tracking import Tracker
 from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
@@ -77,6 +78,11 @@ class Session:
         self.scan, self.ways = None, queue.Queue()
         self.route, self.offline = route, offline      # offline: Gemini не спрашиваем совсем
         self.follower, self.noted = None, 0.0
+        self.hiding = (RouteHiding(profile.taps[Do.HIDE], profile.taps[Do.LEAVE_HIDING], profile.press, self.log)
+                       if offline and profile.hide_template and profile.exit_template
+                       and Do.HIDE in profile.taps and Do.LEAVE_HIDING in profile.taps else None)
+        self.hide_threat_at = float("-inf")
+        self.hide_nodes = set()
         self.eyes, self.told = None, float("-inf")
         self.cadence = Cadence(EYES_HZ)
         self.profile_loop = self.accepted = self.frame_at = None
@@ -102,6 +108,8 @@ class Session:
             if reason:
                 self.recorder.event(kind, details=data)
                 self.recorder.trigger(reason)
+            elif kind.startswith("hide_"):
+                self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
     def _dispatch(self, command):
@@ -178,13 +186,32 @@ class Session:
         f = self.follower
         if self.offline and self.observer.over(image):
             self.hands.release()
+            if self.hiding and self.hiding.active:
+                self.log("hide_failed", time=now, node=round(f.place, 1), reason="game_over",
+                         phase=self.hiding.phase)
             self.log("route_end", done=False, lost=False, over=True, place=round(f.place, 1))
             self.follower, self.finished = None, "игра окончена"
             return False
         self._watch_enemies(image, now)
+        if self.hiding and not f.failure:
+            command = self._hide_route(f, now)
+            if command is not None:
+                self.walking = False
+                if self.hiding.failure:
+                    self.hands.release()
+                    self.finished = self.hiding.failure
+                    return False
+                return self._dispatch(command)
         recovery = f.recovery
         known = set(f.history.confirmed)
+        prior_fix = f.fix
         command = f.step(small(image), now)
+        if (self.hiding and self.state.reflex and self.state.reflex.playing
+                and self.state.reflex.hide_prompt and f.fix and f.fix is not prior_fix
+                and not (f.search or f.fleeing or f.recovery)
+                and f.fix.node not in self.hide_nodes):
+            self.hide_nodes.add(f.fix.node)
+            self.log("hide_spot_seen", time=now, node=f.fix.node, points=f.fix.points)
         if recovery and f.recovery is None:
             self.log("route_recovered", node=f.fix.node, points=f.fix.points,
                      low=round(recovery.low, 1), high=round(recovery.high, 1))
@@ -223,6 +250,35 @@ class Session:
                     self.finished = f"остались непроверенные действия: {unresolved}"
                 return False
         return self._dispatch(command)
+
+    def _hide_route(self, f, now):
+        h = self.hiding
+        # Fresh detector result only. Unknown is never counted as clear.
+        threat = None
+        if self.eyes and not self.eyes.error:
+            at, enemies = self.eyes.seen
+            if 0 <= now - at < .6:
+                threat = any(e.name in self.profile.enemies and e.sure >= CHASE_SURE for e in enemies)
+                if threat:
+                    self.hide_threat_at = at
+        reflex = self.state.reflex
+        eligible = f.fleeing or f.recovery is not None
+        before = h.phase
+        command = h.step(now, f.place, reflex, eligible, threat,
+                         now - self.hide_threat_at <= THREAT_MEMORY or
+                         f.fleeing and now < f.flee_until)
+        if command is None:
+            return None
+        # Never route a shelter E press through InteractionHistory. Do not
+        # count interrupted route input or its later UI banner as shelter input.
+        if before == "idle" and h.active:
+            f.suspend_for_hide()
+        f.at = now
+        if before == "leave_wait" and h.phase == "idle" and not h.failure:
+            f.recover_after_hide(now)
+        elif before == "enter_wait" and h.phase == "idle" and not h.failure:
+            f.resume_failed_hide(now)
+        return command
 
     def _yaw(self, at):
         """Куда повёрнута камера на кадре, снятом в момент at."""
@@ -277,7 +333,7 @@ class Session:
         elif at > self.told and now - at < 0.6:
             self.told = at
             enemy = chosen.enemy if chosen else None
-            started = enemy and self.follower.flee(now, enemy.angle)
+            started = enemy and not (self.hiding and self.hiding.active) and self.follower.flee(now, enemy.angle)
             if started and self.profile_loop:
                 self.accepted = now
                 self.profile_loop.count("accepted")
