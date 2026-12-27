@@ -19,7 +19,7 @@ def follower(prompted=True, history=None):
     route = history.route if history else SimpleNamespace(
         nodes=[Node(frozenset({"w"}), 0, "e" if i == 1 else None) for i in range(12)],
         now=(None, True), locate=lambda *_: None, drift=lambda _: None,
-        matcher=SimpleNamespace(prompts=lambda _: True, prompted=lambda *_: prompted, compare=lambda *_: None))
+        matcher=SimpleNamespace(prompts=lambda _: True, prompted=lambda *_: prompted, compare=lambda *_: None, pairs=lambda *_: None))
     return Follower(route, {"e": .4}, start=1, history=history, success=lambda gray: {0: 0, 2: 2}.get(int(gray[0, 0]), 1))
 
 
