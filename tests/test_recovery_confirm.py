@@ -20,7 +20,7 @@ class RecoveryConfirmationTest(unittest.TestCase):
         f.place = 181.
         f.at = 0.
         f.flee(0)
-        f.place = 159.
+        f.place = min(159., pending) if pending is not None else 159.
         if pending is not None:
             f.history.pending.add(pending)
         f.step(GRAY, READY)
@@ -131,6 +131,55 @@ class RecoveryConfirmationTest(unittest.TestCase):
         spans = [c.args[1] for c in self.route.match.call_args_list]
         self.assertTrue(spans)
         self.assertLessEqual(max(i for span in spans for i in span), 158)
+
+    def test_rejected_view_skips_alias_not_other_views(self):
+        import numpy as np
+        from bot.route import Recovery
+        f = self.scene(lambda h: Fix(180, 15, -h, 1.))
+        r = Recovery(181.)
+        complete = False
+        while not complete:
+            complete, fix = r.scan(self.route, view(0), 249, 0)
+        self.assertEqual(fix.node, 180)
+        r.reject(r.observation(fix))
+        self.route.match.reset_mock()
+        complete = False
+        while not complete:
+            complete, fix = r.scan(self.route, np.clip(view(0).astype(np.int16) + 2, 0, 255).astype(np.uint8), 249, 0)
+        self.assertIsNone(fix)
+        self.assertNotIn(180, [i for call in self.route.match.call_args_list for i in call.args[1]])
+        complete = False
+        while not complete:
+            complete, fix = r.scan(self.route, view(40), 249, 40)
+        self.assertEqual(fix.node, 180)
+
+    def test_probe_is_stopped_at_deadline(self):
+        f = self.scene(lambda h: Fix(180, 15, -h, 1.))
+        self.until(lambda: f.recovery.candidate is not None)
+        f.recovery.deadline = self.now + .05
+        command = self.tick()
+        self.assertTrue(f.lost)
+        self.assertFalse(command.hold or command.turn)
+        self.assertEqual(f.recovery_events[-1]["result"], "timeout")
+
+    def test_provisional_fix_cannot_press_when_road_disappears(self):
+        f = self.scene(lambda h: Fix(157, 39, -h, 1.), pending=158)
+        self.until(lambda: f.recovery is None)
+        for _ in range(12):
+            cmd = self.tick()
+            self.assertNotIn("e", cmd.hold)
+            self.assertEqual(f.place, 157)
+        self.assertEqual(f.history.pending, {158})
+        self.assertFalse(f.history.confirmed)
+
+    def test_stable_following_retires_old_corridor(self):
+        f = self.scene(lambda h: Fix(157, 39, -h, 1.))
+        self.until(lambda: f.recovery is None)
+        self.route.locate = lambda *_: Fix(int(f.place), 39, 0., 1.)
+        self.until(lambda: f.relock is None, 4.)
+        self.route.locate = lambda *_: None
+        self.until(lambda: f.search, 3.)
+        self.assertIsNone(f.recovery)
 
 
 if __name__ == "__main__":

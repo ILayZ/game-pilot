@@ -109,7 +109,7 @@ class Session:
             if reason:
                 self.recorder.event(kind, details=data)
                 self.recorder.trigger(reason)
-            elif kind.startswith("hide_"):
+            elif kind.startswith("hide_") or kind in ("recovery_candidate", "route_recovered"):
                 self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
@@ -201,6 +201,7 @@ class Session:
             command = self._hide_route(f, hide_now)
             if command is not None:
                 self.walking = False
+                self._log_recovery_candidates(f)
                 f.listen(small(image))
                 self._log_confirmed(f, known)
                 if self.hiding.failure:
@@ -211,6 +212,7 @@ class Session:
         recovery = f.recovery
         prior_fix = f.fix
         command = f.step(small(image), now)
+        self._log_recovery_candidates(f)
         if (self.hiding and self.state.reflex and self.state.reflex.playing
                 and self.state.reflex.hide_prompt and f.fix and f.fix is not prior_fix
                 and not (f.search or f.fleeing or f.recovery)
@@ -259,6 +261,11 @@ class Session:
                     self.finished = f"остались непроверенные действия: {unresolved}"
                 return False
         return self._dispatch(command)
+
+    def _log_recovery_candidates(self, f):
+        for event in f.recovery_events:
+            self.log("recovery_candidate", **event)
+        f.recovery_events.clear()
 
     def _log_confirmed(self, f, known):
         for node in sorted(f.history.confirmed - known):

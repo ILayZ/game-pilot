@@ -25,6 +25,11 @@ BACK_OFF = 0.8         # с: перед поиском и после полно�
 RECOVERY_MARGIN = 32    # узлы: ошибка оценки возможна в обе стороны
 RECOVERY_BATCH = 12     # не больше стольких сравнений за такт
 RECOVERY_LIMIT = 32.0   # с после последнего периода тишины
+RECOVERY_STRONG = 24    # сильная привязка без подтверждения (не меняет ENOUGH)
+PROBE_TURN = 15.0       # небольшой взгляд с иной точкой обзора
+PROBE_NODES = 3         # второй ракурс должен указывать на то же место
+PROBE_ERROR = 8.0      # допустимая ошибка угла второго ракурса
+RECOVERY_RELOCK = 3.0  # с: не выбрасываем область сразу после привязки
 SEARCH_SPAN = 14       # узлов в обе стороны
 TURN_SPEED = 300       # градусов в секунду
 BLACK = 8              # яркость: темнее этого не видно ничего
@@ -242,6 +247,43 @@ def quality(fix):
     return fix.points * min(fix.scale, 1 / fix.scale) ** 2
 
 
+def recovery_view(gray):
+    return cv2.resize(gray, (48, 32), interpolation=cv2.INTER_AREA)
+
+
+def view_changed(before, after):
+    """Reject the same image, including a uniform change in brightness."""
+    delta = after.astype(np.int16) - before
+    return np.mean(np.abs(delta - np.median(delta)) > 4) >= .10
+
+
+def wrap_angle(angle):
+    return (angle + 180) % 360 - 180
+
+
+@dataclass(frozen=True)
+class RecoveryCandidate:
+    fix: Fix
+    view: np.ndarray
+    heading: float
+
+    def rejection(self, other, nodes):
+        # The two estimated absolute camera headings must differ by the
+        # actual commanded look, not merely by a similar match score.
+        if other is None:
+            return "no_match"
+        if abs(other.fix.node - self.fix.node) > PROBE_NODES:
+            return "different_place"
+        turned = wrap_angle(other.heading - self.heading)
+        if abs(turned) < PROBE_TURN - 1 or not view_changed(self.view, other.view):
+            return "same_view"
+        first = nodes[self.fix.node].heading - self.fix.error
+        second = nodes[other.fix.node].heading - other.fix.error
+        if abs(wrap_angle(second - first - turned)) > PROBE_ERROR:
+            return "different_heading"
+        return None
+
+
 class Recovery:
     """Область поиска переживает повторную погоню, снимок и манёвр — нет."""
     def __init__(self, place, previous=None):
@@ -252,6 +294,16 @@ class Recovery:
         self.features, self.best = None, None
         self.view_score, self.direction = -1., 0.
         self.move_until = None
+        self.candidate, self.rejected = None, []
+        self.view, self.scan_heading = None, None
+
+    def observation(self, fix):
+        return RecoveryCandidate(fix, self.view, self.scan_heading)
+
+    def reject(self, observation):
+        # Exclude this node for a visually equivalent viewpoint, not for the
+        # entire corridor. It may be the right node in a genuinely new view.
+        self.rejected.append(observation)
 
     def retreat(self, gray, now, dt, turning):
         """Считаем путь только за предыдущий шаг вперёд с изменением вида."""
@@ -282,13 +334,18 @@ class Recovery:
             self.features = route.matcher.features(gray)
             self.best = None
             # Контраст в разных частях кадра — косвенный признак свободного обзора.
-            thumb = cv2.resize(gray, (48, 32), interpolation=cv2.INTER_AREA)
-            score = float(thumb[4:24, 6:42].reshape(4, 5, 6, 6).std(axis=(1, 3)).mean())
+            self.view, self.scan_heading = recovery_view(gray), heading
+            self.excluded = {i for item in self.rejected if not view_changed(item.view, self.view)
+                             for i in range(item.fix.node - PROBE_NODES, item.fix.node + PROBE_NODES + 1)}
+            score = float(self.view[4:24, 6:42].reshape(4, 5, 6, 6).std(axis=(1, 3)).mean())
             if score > self.view_score:
                 self.view_score, self.direction = score, heading
         if self.features[1] is not None:
             end = min(self.index + RECOVERY_BATCH, self.end)
-            fix = route.match(self.features, range(self.index, end))
+            span = range(self.index, end)
+            if self.excluded:
+                span = [i for i in span if i not in self.excluded]
+            fix = route.match(self.features, span) if span else None
             if fix and (not self.best or quality(fix) > quality(self.best)):
                 self.best = fix
             self.index = end
@@ -296,6 +353,19 @@ class Recovery:
                 return False, None
         self.features = None
         return True, self.best
+
+
+@dataclass
+class RecoveryReturn:
+    """A recent accepted fix; keep the old corridor in case it immediately disappears."""
+    recovery: Recovery
+    at: float
+    seen: float
+    place: float
+    tap_from: int
+    search: int
+    heading_offset: float
+    accepted: tuple
 
 
 class InteractionHistory:
@@ -341,7 +411,8 @@ class Follower:
         self.over_node, self.over_until, self.excess = -1, 0.0, 0.0     # поворот, который проскочили; до какого времени отходим
         self.drift = None          # градусы: насколько снесло влево (дальнейший путь правее)
         self.back = 0.0            # до какого времени пятимся
-        self.recovery = None
+        self.recovery = self.relock = None
+        self.recovery_events = []
         self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
         self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране. None: только что
 
@@ -411,6 +482,8 @@ class Follower:
         # Команда прошлого такта ушла в его конце, а такт в темноте длится до 0,4 с: на этом кадре её ещё не видно.
         self.turns = [((now if delay else self.at) if t is None else t, turn) for t, turn in self.turns]
         self.at = now
+        if self.relock and now - self.relock.at > RECOVERY_RELOCK + SEARCH_AFTER:
+            self.relock = None
         self.began = now if self.began is None else self.began
         self.black_at = min(self.black_at, now)
         self.dim = float(np.median(gray)) < DARK
@@ -440,6 +513,18 @@ class Follower:
             return Command(frozenset({self.dodge, "shift"}))
         tap = self.next_tap()
         self.fix = fix = self.route.locate(gray, self.place, min(BEHIND, int(self.place) - self.floor), min(AHEAD, tap - int(self.place)))
+        if self.relock:
+            if fix:
+                self.relock.seen = now
+                if now - self.relock.at >= RECOVERY_RELOCK:
+                    self.relock = None
+            else:
+                # A fresh recovery fix that immediately vanishes is suspect.
+                # Do not advance, press a button, or finish from dead reckoning
+                # while deciding whether to return to the original corridor.
+                if now - self.relock.seen >= SEARCH_AFTER:
+                    self._resume_recovery(now)
+                return Command()
         if self.route.now[1] is not None:
             self.black_at = now
         elif now - self.black_at < BLACK_WAIT:           # экран чёрный: стоим, пока что-то не станет видно
@@ -536,14 +621,17 @@ class Follower:
         """Прерываем поиск и нажатие. Первые шаги делаем от врага, видимого сейчас."""
         if now < self.flee_until:
             return False
-        self.recovery = Recovery(self.place, self.recovery)
+        self._end_candidate("interrupted")
+        tentative = self.relock is not None
+        previous = self.recovery or (self.relock.recovery if tentative else None)
+        self.recovery, self.relock = Recovery(self.place, previous), None
         self._finish_hold(now)
         if self.key_node is not None:
             self.blind_tap = None
         self.reach_node = -1        # вернёмся к кнопке: подсказку ждём заново
         self.key_until, self.key, self.key_node = 0.0, None, None
         lost = self.fleeing and self.off_route       # с прошлого побега место ещё не узнали
-        self.off_route = lost or bool(self.search) or self.place <= self.start
+        self.off_route = tentative or lost or bool(self.search) or self.place <= self.start
         self.blind_until = 0.0
         self.search, self.left, self.back = 0, 0.0, 0.0
         self.turns.clear()
@@ -567,11 +655,14 @@ class Follower:
         self.reach_node = -1
         self.turns.clear()
         if self.recovery:
-            self.recovery.previous = None
+            self._end_candidate("interrupted")
+            self.recovery.previous = self.recovery.features = None
 
     def recover_after_hide(self, now):
         """A shelter changes the view; re-localize over GP-18's escape corridor."""
-        self.recovery = Recovery(self.place, self.recovery)
+        self._end_candidate("interrupted")
+        previous = self.recovery or (self.relock.recovery if self.relock else None)
+        self.recovery, self.relock = Recovery(self.place, previous), None
         self.recovery.deadline = now + RECOVERY_LIMIT
         self.fleeing, self.flee_until = False, 0.
         self.search, self.look_at, self.back, self.left = 1, now, 0., 0.
@@ -744,9 +835,42 @@ class Follower:
             self.dark_node, self.dark_at = i, now
         return now - self.dark_at < DARK_WAIT
 
+    def _candidate_event(self, candidate, result, **extra):
+        self.recovery_events.append(dict(node=candidate.fix.node, points=candidate.fix.points,
+                                         result=result, **extra))
+
+    def _end_candidate(self, result, **extra):
+        if self.recovery and self.recovery.candidate:
+            candidate = self.recovery.candidate
+            self._candidate_event(candidate, result, **extra)
+            self.recovery.candidate = None
+            return candidate
+
+    def _resume_recovery(self, now):
+        previous, self.relock = self.relock, None
+        recovery = previous.recovery
+        # Avoid endlessly re-accepting the same bad fix from the same view.
+        for observation in previous.accepted:
+            recovery.reject(observation)
+        self.recovery = recovery
+        recovery.features = recovery.best = recovery.candidate = None
+        recovery.move_until = None
+        self._candidate_event(previous.accepted[-1], "resumed")
+        self.place = min(previous.place, min(self.history.pending, default=len(self.route.nodes)))
+        self.tap_from = min(previous.tap_from, min(self.history.pending, default=len(self.route.nodes)))
+        self.heading += previous.heading_offset
+        self.search, self.left, self.back, self.look_at = previous.search + 1, 0., 0., now
+        self.fix, self.floor, self.turns, self.past, self.raw, self.drift = None, 0, [], [], None, None
+        self.dodge_until = self.over_until = 0.
+        self.short_node, self.reach_node = -9, -1
+        self.off_route = True
+        self.lost = now >= recovery.deadline or self.search > SEARCH_TURNS
+        self.seen_at = self.best_at = now
+
     def _search(self, gray, now, dt) -> Command:
         recovery = self.recovery
         if recovery and (self.lost or now >= recovery.deadline):
+            self._end_candidate("timeout")
             self.lost = True
             return Command()
         if now < self.back:
@@ -773,16 +897,46 @@ class Follower:
                 return Command()
             stop = min(self.next_tap(), min(self.history.pending, default=len(self.route.nodes)))
             complete, fix = recovery.scan(self.route, gray, stop, self.heading)
-            self.fix = fix
+            self.fix = None
             if not complete:
                 return Command()
+            # A late interaction answer can change the pending boundary during
+            # batched scanning. Never accept a fix beyond the current barrier.
+            if fix and fix.node > stop:
+                fix = None
+            candidate = recovery.candidate
+            accepted = ()
+            if candidate:
+                other = recovery.observation(fix) if fix else None
+                reason = candidate.rejection(other, self.route.nodes)
+                if reason is None:
+                    self._end_candidate("confirmed", confirmed_node=fix.node, confirmed_points=fix.points)
+                    accepted = candidate, other
+                else:
+                    self._end_candidate("rejected", reason=reason, observed_node=fix.node if fix else None,
+                                        observed_points=fix.points if fix else None)
+                    recovery.reject(candidate)
+                    fix = None
+            elif fix:
+                other = recovery.observation(fix)
+                if fix.points < RECOVERY_STRONG:
+                    recovery.candidate = other
+                    self._candidate_event(other, "proposed")
+                    self.left = PROBE_TURN
+                    return Command()
+                accepted = (other,)
+            self.fix = fix
         else:
             span = self.span * (3 if self.search > 1 + 360 // SEARCH_STEP else 1)     # полный круг не помог: мы дальше, чем думали
             self.fix = fix = self.route.locate(
                 gray, self.place, span, span if self.span > SEARCH_SPAN else min(span, self.next_tap() - int(self.place)))
         if fix:
             slipped = not recovery and SLIP[0] <= self.place - fix.node <= SLIP[1]
-            self.place, self.heading = float(fix.node), self.route.nodes[fix.node].heading - fix.error
+            heading = self.route.nodes[fix.node].heading - fix.error
+            if recovery:
+                self.relock = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
+                                             self.heading - heading, accepted)
+            self.place, self.heading = float(fix.node), heading
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
             if recovery:

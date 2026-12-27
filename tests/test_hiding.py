@@ -245,7 +245,7 @@ class HidingTest(unittest.TestCase):
                 self.assertFalse(self.hands.down)
 
     def test_confirmed_exit_relocalizes_without_skipping_pending(self):
-        from bot.route import ENOUGH, Fix
+        from bot.route import RECOVERY_STRONG, Fix
         self.f.route.nodes[25].tap = "e"
         self.f.history.pending.add(25)
         self.enter()
@@ -254,7 +254,7 @@ class HidingTest(unittest.TestCase):
         self.tick(41.6)
         self.tick(41.8)
         self.f.route.matcher = SimpleNamespace(features=lambda _: (None, True))
-        self.f.route.match = lambda _, span: Fix(23, ENOUGH, 0, 1) if 23 in span else None
+        self.f.route.match = lambda _, span: Fix(23, RECOVERY_STRONG, 0, 1) if 23 in span else None
         for t in (42., 42.2, 42.4, 42.6):
             self.tick(t)
             if not self.f.search:
@@ -264,3 +264,22 @@ class HidingTest(unittest.TestCase):
         self.assertEqual(self.f.history.pending, {25})
         self.assertEqual(self.f.next_tap(), 25)
         self.assertIn("route_recovered", [k for k, _ in self.events])
+
+    def test_weak_recovery_is_logged_and_requires_second_view(self):
+        import numpy as np
+        from bot.route import Fix
+        from tests.test_route import view
+        self.f.recover_after_hide(10.)
+        self.f.route.matcher = SimpleNamespace(features=lambda _: (None, True))
+        self.f.route.match = lambda _, span: Fix(23, 17, -self.f.heading, 1) if 23 in span else None
+        for i in range(1, 25):
+            self.window.image = np.repeat(view(self.f.heading)[..., None], 3, axis=2)
+            self.tick(10 + .1 * i)
+            if not self.f.search:
+                break
+        self.assertEqual(self.f.place, 23)
+        self.assertIsNone(self.f.recovery)
+        candidates = [data for kind, data in self.events if kind == "recovery_candidate"]
+        self.assertEqual([(e["node"], e["points"], e["result"]) for e in candidates],
+                         [(23, 17, "proposed"), (23, 17, "confirmed")])
+        self.assertEqual(sum(kind == "route_recovered" for kind, _ in self.events), 1)
