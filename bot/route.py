@@ -312,7 +312,8 @@ class Follower:
     def __init__(self, route, press=None, start=None, history=None, success=None):
         self.route, self.press = route, press or {}
         self.success = success     # кадр -> видно ли, что нажатие сработало. None: игра этого не показывает
-        self.check, self.shown, self.failure = None, False, None     # (узел, до какого времени ждём ответа); ответ уже был на экране; почему дальше нельзя
+        self.check, self.failure = None, None     # (узел, до какого времени ждём ответа); почему дальше нельзя
+        self.asked, self.shown, self.stale = None, 0, False     # чьего ответа ждём; надпись на прошлом кадре; была ещё до первого нажатия
         self.span = SEARCH_SPAN if start is not None else len(route.nodes)
         lost, start = start is None, start or 0
         self.place, self.at, self.heading = float(start), None, route.nodes[start].heading   # heading: наша оценка в системе маршрута
@@ -356,28 +357,37 @@ class Follower:
         self.key_node, self.key = i, self.route.nodes[i].tap
         self.key_until = now + self.press.get(self.key, 0.1)
         if self.success:
-            self.check, self.shown = (i, self.key_until + CONFIRM), self.success(self.gray)
+            self.check = i, self.key_until + CONFIRM
+            if self.asked != i:                  # при повторе не сбрасываем: ответ на прошлое нажатие бывает поздним
+                self.asked, self.shown = i, self.success(self.gray)
+                self.stale = bool(self.shown)
         return Command(frozenset({self.key}))
 
     def _fail(self, i):
         self.failure = f"нажатие в узле {i} не сработало"
         return Command()
 
-    def _watch(self, gray, now):
-        """Ждём ответа игры на нажатие, даже если уже убегаем."""
+    def _listen(self, gray):
+        """Ищем ответ игры с первого нажатия, даже если снова держим клавишу, подходим к кнопке или убегаем."""
+        i, seen, before = self.asked, self.success(gray), self.shown
+        self.shown = seen
+        if not (seen == 1 and before != 1 or seen == 2 and not self.stale):      # надпись от прошлого дела не считается
+            return
+        h = self.history
+        h.pending.discard(i)
+        h.skipped.discard(i)
+        h.confirmed.add(i)
+        if self.key_node == i:
+            h.tries[i] = h.tries.get(i, 0) + 1
+            self.key_node, self.key_until = None, 0.0
+        self.check, self.asked, self.reach_node, self.tap_from = None, None, -1, i + 1
+
+    def _watch(self, now):
         i, until = self.check
-        seen = self.success(gray)
-        if seen and not self.shown:              # надпись от прошлого дела не считается
-            h = self.history
-            h.pending.discard(i)
-            h.skipped.discard(i)
-            h.confirmed.add(i)
-            self.check, self.tap_from = None, i + 1
-        elif now > until:
+        if now > until:
             self.check, self.reach_node = None, -1      # подойдём и нажмём снова
             if self.history.tries.get(i, 0) >= TRIES and not self.fleeing:     # от врага сначала убежим
                 self._fail(i)
-        self.shown = self.shown and seen
 
     def _finish_hold(self, now):
         if self.key_node is not None and now >= self.key_until:
@@ -400,11 +410,13 @@ class Follower:
         self.dim = float(np.median(gray)) < DARK
         self.seen_at = now if self.seen_at is None else self.seen_at
         self.best_at = min(self.best_at, now)
+        if self.asked is not None:
+            self._listen(gray)
         if now < self.key_until:
             return Command(frozenset({self.key}))
         self._finish_hold(now)
         if self.check:
-            self._watch(gray, now)
+            self._watch(now)
         if self.failure:
             return Command()
         if self.check and not self.fleeing:      # стоим у кнопки, пока игра не ответит

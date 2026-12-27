@@ -34,7 +34,7 @@ class ReflexObserver:
         self.exit_area, self.exit_template = profile.exit_area, self._load(profile.exit_template)
         self.pause_area, self.pause_template = profile.pause_area, self._load(profile.pause_template)
         self.over_area, self.over_template = profile.over_area, self._load(profile.over_template)
-        self.done_area, self.done_template = profile.done_area, self._load(profile.done_template)
+        self.done_areas, self.done_template = (profile.done_area, profile.done_corner), self._load(profile.done_template)
         self.anchor = None        # (время, маленький кадр)
         self.still_since = None
         self.stuck_since = None
@@ -65,11 +65,15 @@ class ReflexObserver:
         """Проиграли: на экране надпись о конце игры."""
         return self._found(image, self.over_template, self.over_area)
 
-    def done(self, gray) -> bool:
-        """Игра ответила на нажатие. gray: серый кадр 576x360, как у маршрута."""
-        x0, y0, x1, y1 = self.done_area
-        text = cv2.morphologyEx(gray[y0:y1, x0:x1], cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8))
-        return bool(cv2.matchTemplate(text, self.done_template, cv2.TM_CCOEFF_NORMED).max() >= DONE_SCORE)
+    def done(self, gray) -> int:
+        """Игра ответила на нажатие: 1 надпись в середине, 2 уже в углу, 0 нет. gray: серый кадр 576x360, как у маршрута."""
+        for place, area in enumerate(self.done_areas, 1):
+            if area:
+                x0, y0, x1, y1 = area
+                text = cv2.morphologyEx(gray[y0:y1, x0:x1], cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8))
+                if cv2.matchTemplate(text, self.done_template, cv2.TM_CCOEFF_NORMED).max() >= DONE_SCORE:
+                    return place
+        return 0
 
     def observe(self, image, at: float, walking: bool) -> Reflex:
         """image: BGR без рамки окна. walking: бот сейчас держит «вперёд» и не поворачивает."""
