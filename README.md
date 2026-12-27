@@ -39,6 +39,8 @@ python play.py --game fnaf --control --now --offline --route routes/my_route --m
 ```
 
 `F8` старт и пауза, `F9` выход. Без `--control` бот только смотрит и ничего не нажимает.
+Для регистрации звукового сигнала FNAF добавьте [`--audio-cue`](docs/AUDIO.md). Сигнал не влияет на движение.
+
 Для слоя Gemini нужна переменная окружения `GEMINI_API_KEY`. В файлы ключ не пишите.
 
 Тесты: `python -m unittest discover -s tests -t .`
