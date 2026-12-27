@@ -12,6 +12,7 @@ from bot.route import CONFIRM, TAP_WAIT, TRIES, Follower, Node
 from tests import encounters
 
 QUIET, TOLD = np.zeros((36, 58), np.uint8), np.full((36, 58), 255, np.uint8)     # ответа нет; ответ на экране
+MOVED = np.full((36, 58), 2, np.uint8)       # надпись уже уехала в угол
 
 
 def follower(prompted=True, history=None):
@@ -19,7 +20,7 @@ def follower(prompted=True, history=None):
         nodes=[Node(frozenset({"w"}), 0, "e" if i == 1 else None) for i in range(12)],
         now=(None, True), locate=lambda *_: None, drift=lambda _: None,
         matcher=SimpleNamespace(prompts=lambda _: True, prompted=lambda *_: prompted, compare=lambda *_: None))
-    return Follower(route, {"e": .4}, start=1, history=history, success=lambda gray: gray[0, 0] > 0)
+    return Follower(route, {"e": .4}, start=1, history=history, success=lambda gray: {0: 0, 2: 2}.get(int(gray[0, 0]), 1))
 
 
 class InteractionTest(unittest.TestCase):
@@ -53,6 +54,37 @@ class InteractionTest(unittest.TestCase):
         f.step(TOLD, 4)
         self.assertEqual(f.history.confirmed, {1})
         self.assertIsNone(f.failure)
+
+    def test_late_answer_to_the_first_press_counts(self):
+        """Живая попытка 27.12.2026: рубильник сработал, а надпись появилась во время второго нажатия."""
+        again = .4 + CONFIRM + .1
+        for frames in ([(again + .1, TOLD)],                          # пока держим E снова
+                       [(again + .1, TOLD), (again + 1, MOVED)],
+                       [(again + 1, MOVED)]):                         # середину пропустили, видим только в углу
+            f = follower()
+            f.step(QUIET, 0)
+            f.step(QUIET, .5)
+            self.assertIn("e", f.step(QUIET, again).hold)
+            for t, frame in frames:
+                f.step(frame, t)
+            self.assertEqual(f.history.confirmed, {1})
+            self.assertEqual(f.next_tap(), 12)
+
+    def test_answer_between_presses_counts(self):
+        f = follower()
+        f.route.matcher.prompted = lambda *_: f.at < 1           # после нажатия подсказки больше нет: ищем кнопку
+        f.step(QUIET, 0)
+        f.step(QUIET, .5)
+        f.step(QUIET, .4 + CONFIRM + .1)
+        self.assertNotIn("e", f.step(TOLD, .4 + CONFIRM + .2).hold)
+        self.assertEqual(f.history.confirmed, {1})
+
+    def test_old_banner_moving_to_the_corner_does_not_count(self):
+        f = follower()
+        f.step(TOLD, 0)
+        for t, frame in ((.5, TOLD), (.7, QUIET), (.9, MOVED), (1.5, MOVED)):
+            f.step(frame, t)
+        self.assertFalse(f.history.confirmed)
 
     def test_old_banner_does_not_count(self):
         f = follower()
@@ -124,6 +156,13 @@ class BannerTest(unittest.TestCase):
         for level in (0, 40, 100):
             self.assertTrue(self.eyes.done(self.frame(level)), level)
             self.assertFalse(self.eyes.done(self.frame(level, text=False)), level)
+
+    def test_banner_that_moved_to_the_corner(self):
+        h, w = self.eyes.done_template.shape
+        image = self.frame(20, text=False)
+        image[21:21 + h, 44:44 + w] = cv2.add(image[21:21 + h, 44:44 + w], self.eyes.done_template)     # место с живой записи
+        self.assertEqual(self.eyes.done(image), 2)
+        self.assertEqual(self.eyes.done(self.frame(20)), 1)
 
     def test_other_text_is_not_the_banner(self):
         image = cv2.putText(self.frame(20, text=False), "Chica is here", (225, 90), cv2.FONT_HERSHEY_SIMPLEX, .5, 255, 1)
