@@ -136,20 +136,20 @@ class Session:
             return False
         self._watch_enemies(image, now)
         command = f.step(small(image), now)
-        if f.failure:
-            self.log("interaction_failed", reason=f.failure, place=round(f.place, 1), pending=sorted(f.history.pending),
-                     frame=self._save(image) if self.frames else None)
-            self.finished = f.failure
-            self.hands.release()
-            return False
-        self.walking = "w" in command.hold and not command.turn
         if self.recorder:
             self.recorder.event("route", place=f.place, heading=f.heading, search=f.search, fleeing=f.fleeing,
                                 fix=None if not f.fix else dict(node=f.fix.node, points=f.fix.points,
                                                                error=f.fix.error, scale=f.fix.scale),
                                 holding=f.key_node, pending=sorted(f.history.pending),
                                 held=sorted(f.history.held), confirmed=sorted(f.history.confirmed),
-                                skipped=sorted(f.history.skipped), verifying=getattr(f, "verifying", None))
+                                skipped=sorted(f.history.skipped), tries=dict(f.history.tries), waiting=f.check and f.check[0])
+        if f.failure:
+            self.hands.release()
+            self.log("interaction_failed", reason=f.failure, place=round(f.place, 1), pending=sorted(f.history.pending),
+                     frame=self._save(image) if self.frames else None)
+            self.finished = f.failure
+            return False
+        self.walking = "w" in command.hold and not command.turn
         if self.offline and (f.done or f.lost):
             self.hands.release()
         if now - self.noted >= 1 or f.done or f.lost:
@@ -452,14 +452,14 @@ def main():
                 session.close()
             else:
                 hands.release()
+            view = session.state.view if session else None
+            if a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
+                if not profile.pause_template or not eyes.paused(window.grab()):
+                    drive.run("esc:0.08")
         finally:
-            if recorder:
+            if recorder:                 # после паузы: пока пишем на диск, игра не должна идти
                 drained = recorder.close()
                 print("Запись завершена:", drained, "пропуски:", dict(recorder.drops), "ошибки:", list(recorder.errors))
-        view = session.state.view if session else None
-        if a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
-            if not profile.pause_template or not eyes.paused(window.grab()):
-                drive.run("esc:0.08")
         print("Остановлено, клавиши отпущены. Журнал:", path)
 
 

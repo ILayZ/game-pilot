@@ -66,7 +66,7 @@ class Recorder:
                 self.drops["samples"] += 1
             # Ограничиваем и размер каждого кадра. JPEG кодирует только фоновый поток.
             h, w = image.shape[:2]
-            sample = cv2.resize(image, (min(w, 576), min(h, 360)), interpolation=cv2.INTER_NEAREST)
+            sample = cv2.resize(image, (min(w, 576), min(h, 360)), interpolation=cv2.INTER_AREA)
             self.frames.append((now, self.frame, sample))
         self.event("capture", sampled=sampled, missed=missed)
 

@@ -3,10 +3,12 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
+import play
 from bot.recorder import Recorder
 
 
@@ -109,6 +111,40 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(events["dispatch"]["down"], ["w"])
         self.assertFalse(events["key"]["pressed"])
         self.assertFalse(self.rec.marker.exists())
+
+    def test_ignored_button_is_recorded_with_its_state(self):
+        from tests.benchmark_recorder import session_for
+        session = session_for(self.rec)
+        self.addCleanup(session.close)
+        self.assertTrue(session.step())
+        follower = session.follower
+        def fail(gray, now):
+            follower.history.pending.add(5)
+            follower.history.tries[5] = 3
+            follower.failure = "нажатие в узле 5 не сработало"
+            return play.Command()
+        with patch.object(follower, "step", fail):
+            self.assertFalse(session.step())
+        _, data = self.read()
+        self.assertEqual(data["reason"], "interaction_failed")
+        events = {e["event"]: e for e in data["events"]}
+        self.assertEqual((events["route"]["frame"], events["route"]["pending"], events["route"]["tries"]), (2, [5], {"5": 3}))
+        self.assertEqual((events["key"]["frame"], events["key"]["pressed"]), (2, False))
+
+    def test_game_is_paused_before_the_recording_is_finished(self):
+        order = []
+        window = SimpleNamespace(focused=lambda: True, grab=lambda: self.image)
+        drive = SimpleNamespace(focus=lambda: None, run=lambda keys: order.append(keys))
+        session = SimpleNamespace(step=lambda: False, finished="игра окончена", close=lambda: order.append("session"),
+                                  history=lambda: None, state=SimpleNamespace(view=None))
+        recorder = SimpleNamespace(close=lambda: order.append("recorder"), drops={}, errors=[], log=lambda *_: None)
+        with (patch.object(play, "GameWindow", lambda *_: window), patch.object(play, "WindowsInput"),
+              patch.object(play, "Session", lambda *_, **__: session), patch.object(play, "Recorder", lambda _: recorder),
+              patch.object(play, "pressed", lambda _: False), patch.object(play.ReflexObserver, "paused", lambda *_: False),
+              patch.dict("sys.modules", drive=SimpleNamespace(Drive=lambda *_: drive)), patch("builtins.print"),
+              patch("sys.argv", ["play.py", "--control", "--now", "--offline", "--record-failures"])):
+            play.main()
+        self.assertEqual(order, ["session", "esc:0.08", "recorder"])
 
     def test_focus_lost_during_grab(self):
         from tests.benchmark_recorder import session_for
