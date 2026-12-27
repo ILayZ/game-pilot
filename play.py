@@ -185,9 +185,6 @@ class Session:
             self.log("guard_" + action, **event)
             if self.recorder:
                 self.recorder.event("guard_" + action, **event)
-        if action == "stop":
-            self.finished = "охранник всё ещё перекрывает путь"
-            return True
         if action and not f.fleeing:
             f.pause_walk(now, recover=action == "recover")
         return action in ("wait", "hold")

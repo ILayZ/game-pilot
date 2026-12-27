@@ -48,18 +48,22 @@ class PatrolTest(unittest.TestCase):
         self.assertIn("s", self.tick(.4, guard() + enemy()))
         self.assertTrue(self.s.follower.fleeing)
 
-    def test_timeout_triggers_one_recovery_then_stops_if_blocked(self):
+    def test_timeout_triggers_one_recovery_then_goes_on_if_still_blocked(self):
+        """Стоять перед охранником нельзя: он светит, и приходит Чика. Попытку не прекращаем."""
         self.s.patrol.timeout = .5
         self.tick(0, guard())
         self.tick(.2, guard())
-        for i in range(2, 18):
+        for i in range(2, 30):
             keys = self.tick(i*.2, guard())
-            self.assertFalse(keys & {"a", "d", "w"})
-            if self.s.finished:
+            self.assertFalse(self.s.finished)
+            if "guard_pass" in self.events:
                 break
+            self.assertFalse(keys & {"a", "d", "w"})
         self.assertEqual(self.events.count("guard_recover"), 1)
-        self.assertTrue(self.s.finished)
-        self.assertFalse(self.s.hands.down)
+        self.assertEqual(self.events.count("guard_pass"), 1)
+        after = [self.tick((i + k) * .2, guard()) for k in range(1, 15)]
+        self.assertTrue(all("w" in keys for keys in after))
+        self.assertEqual(self.events.count("guard_wait"), 1)
 
     def test_comparison(self):
         from tests.guard_replay import compare

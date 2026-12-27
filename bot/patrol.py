@@ -1,6 +1,8 @@
 """Ожидание патруля на пути. Охранники не входят в список преследователей."""
 from .tracking import GAP
 
+PASS = 5.0      # с: не дождались, идём мимо и этого охранника больше не ждём
+
 
 class Patrol:
     def __init__(self, timeout=3.0):
@@ -10,6 +12,7 @@ class Patrol:
         self.waiting = None
         self.retried = False
         self.track = None
+        self.pass_until = float("-inf")
 
     def observe(self, rows, at, yaw, turning):
         self.previous = {k: v for k, v in self.previous.items() if at - v[0] <= GAP}
@@ -39,6 +42,8 @@ class Patrol:
         if escaping:
             self.previous.clear()
             self.blocked_at = float("-inf")
+        if now < self.pass_until:
+            return None
         if now - self.blocked_at > .65:
             clear = self.waiting is not None
             self.waiting, self.retried = None, False
@@ -46,7 +51,8 @@ class Patrol:
         if searching:
             return None
         if self.retried:
-            return "stop"
+            self.waiting, self.retried, self.pass_until = None, False, now + PASS
+            return "pass"
         if self.waiting is None:
             self.waiting = now
             return "wait"
