@@ -182,8 +182,12 @@ class Session:
             self.follower, self.finished = None, "игра окончена"
             return False
         self._watch_enemies(image, now)
+        recovery = f.recovery
         known = set(f.history.confirmed)
         command = f.step(small(image), now)
+        if recovery and f.recovery is None:
+            self.log("route_recovered", node=f.fix.node, points=f.fix.points,
+                     low=round(recovery.low, 1), high=round(recovery.high, 1))
         for node in sorted(f.history.confirmed - known):
             self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0))
         if self.recorder:
