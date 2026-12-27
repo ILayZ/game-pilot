@@ -68,6 +68,19 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(1, sum(b and not a for a, b in zip([False] + presses, presses)))
         self.assertFalse(commands[-1].hold)
 
+    def test_slow_ticks_do_not_correct_the_same_error_twice(self):
+        for dt in (0.05, 0.35):                  # обычный такт и такт в темноте
+            follower, heading = Follower(self.route, {"e": 0.1}, start=0), -30.0
+            sent, seen = [(-1.0, heading)], []   # (когда повернули на самом деле, куда смотрим)
+            for i in range(int(4 / dt)):
+                now = i * dt
+                shown = [h for t, h in sent if t <= now - 0.17][-1]      # картинка опаздывает на 0,17 с
+                command = follower.step(view(shown), now)
+                heading += command.turn
+                sent.append((now + 0.8 * dt, heading))                    # команда уходит в конце такта
+                seen.append(heading - follower.heading)
+            self.assertLess(max(map(abs, seen[int(2 / dt):])), 8, dt)
+
     def test_unknown_start_is_found_by_turning(self):
         follower = Follower(self.route)
         _, heading, _ = self.drive(follower, 200, seconds=30)

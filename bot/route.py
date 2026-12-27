@@ -270,7 +270,7 @@ class Follower:
         self.drift = None          # градусы: насколько снесло влево (дальнейший путь правее)
         self.back = 0.0            # до какого времени пятимся
         self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
-        self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране
+        self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране. None: только что
 
     def _join(self, node):
         # Нижняя граница поиска кнопок меняется при привязке, но сама по себе
@@ -326,6 +326,8 @@ class Follower:
     def step(self, gray, now, delay=0.12) -> Command:
         self.gray = gray
         nodes, dt = self.route.nodes, 0.0 if self.at is None else min(now - self.at, 0.3)
+        # Команда прошлого такта ушла в его конце, а такт в темноте длится до 0,4 с: на этом кадре её ещё не видно.
+        self.turns = [((now if delay else self.at) if t is None else t, turn) for t, turn in self.turns]
         self.at = now
         self.began = now if self.began is None else self.began
         self.black_at = min(self.black_at, now)
@@ -433,7 +435,7 @@ class Follower:
         limit = TURN_SPEED * dt
         turn = max(-limit, min(limit, error * (1 if abs(error) > 20 else min(1, GAIN * dt))))
         self.heading += turn
-        self.turns.append((now, turn))
+        self.turns.append((None, turn))
         go = index
         while go + 1 < len(nodes) and not nodes[go].hold and not nodes[go].tap and abs(nodes[go + 1].heading - self.heading) < SHARP:
             go += 1              # поворот на месте уже сделан: не стоять, а идти, как дальше по показу
@@ -556,7 +558,7 @@ class Follower:
         limit = TURN_SPEED * dt
         turn = max(-limit, min(limit, error * min(1, GAIN * dt)))
         self.heading += turn
-        self.turns.append((now, turn))
+        self.turns.append((None, turn))
         if away > REACH_BACK and not look:       # перед глазами пустая стена: отойти, пока кнопка не покажется
             return Command(frozenset({"s"}), None, turn)
         near = found[2] if found else 0.9
