@@ -12,6 +12,7 @@ F8 в окне игры: старт и пауза. F9: выход. Потеря 
 Кадры окна игры уходят в Gemini: закройте уведомления поверх игры.
 """
 import argparse, ctypes, json, os, queue, threading, time
+from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,7 +25,8 @@ from bot.policy import Do, decide
 from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver
-from bot.enemies import Detector, Watcher, chaser, rejected
+from bot.enemies import Detector, Watcher
+from bot.tracking import Tracker
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
 from bot.state import BotState, Scene, View
@@ -44,6 +46,8 @@ def pressed(key) -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8001)
 
 
+SEEN_AFTER = 0.17    # с: через столько поворот виден на экране (трансляция, замер вживую 0,11-0,19)
+SPIN = 30            # градусов за 0,2 с: кадр смазан, рамкам не верим
 EYES_EVERY = 0.2     # с: как часто показывать кадр сети, которая ищет врагов
 
 
@@ -55,6 +59,8 @@ class Session:
         self.recorder = recorder
         self.submissions = {}
         self.last_result = float("-inf")
+        self.yaw, self.yaws = 0.0, deque([(float("-inf"), 0.0)], maxlen=64)     # (когда поворот виден на экране, сумма градусов)
+        self.tracker = Tracker(profile.chasers)
         if recorder:
             recorder.reset()
             frames = None    # в этом режиме только кольцевая запись
@@ -97,6 +103,9 @@ class Session:
         if self.recorder:
             self.recorder.event("command", hold=sorted(command.hold), tap=command.tap, turn=command.turn)
         ok = self.hands.apply(command)
+        if command.turn:
+            self.yaw += command.turn
+            self.yaws.append((time.monotonic() + SEEN_AFTER, self.yaw))
         if self.recorder:
             self.recorder.event("dispatch", ok=ok, down=sorted(self.hands.down))
         return ok
@@ -170,6 +179,10 @@ class Session:
                 return False
         return self._dispatch(command)
 
+    def _yaw(self, at):
+        """Куда повёрнута камера на кадре, снятом в момент at."""
+        return next(turn for seen, turn in reversed(self.yaws) if seen <= at or seen == self.yaws[0][0])
+
     def _watch_enemies(self, image, now):
         """Показать кадр сети и бежать назад, если впереди тот, кто гонится."""
         if not self.eyes:
@@ -183,18 +196,28 @@ class Session:
                 self.recorder.event("submit", source_time=now)
             self.eyes.show(image, now)
         at, enemies = self.eyes.seen
-        if self.recorder and at > self.last_result:
+        chosen = None
+        if at > self.last_result:
             self.last_result = at
-            chosen = chaser(enemies, self.profile.chasers)
+            stale = now - at >= .6
+            yaw = self._yaw(at)
+            turning = abs(yaw - self._yaw(at - .2)) > SPIN
+            rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning, yaw)
+            chosen = self.tracker.pick(rows)
             candidates = []
-            for e in enemies:
-                reason = rejected(e, self.profile.chasers)
-                if reason is None and e is not chosen:
-                    reason = "lower_rank"
+            for i, e in enumerate(enemies):
+                row = rows[i] if rows else None
+                reason = "stale" if stale else "detector_error"
+                if row:
+                    reason = None if row is chosen else "lower_rank" if row.accepted else row.reason
                 candidates.append(dict(name=e.name, score=e.sure, angle=e.angle, height=e.height,
-                                       box=e.box, rejected=reason))
-            self.recorder.event("result", source_frame=self.submissions.pop(at, None),
-                                source_time=at, age=now-at, stale=now-at >= .6, candidates=candidates)
+                                       box=e.box, rejected=reason, track=row.id if row else None,
+                                       decision=row.reason if row else reason, ttc=row.ttc if row else None))
+            if self.recorder:
+                self.recorder.event("result", source_frame=self.submissions.pop(at, None),
+                                    source_time=at, age=now-at, stale=stale, turning=turning, candidates=candidates)
+            elif candidates:
+                self.log("tracks", source_time=at, turning=turning, candidates=candidates)
         if self.eyes.error:
             if self.recorder:
                 self.recorder.event("detector_error", error=self.eyes.error)
@@ -202,7 +225,7 @@ class Session:
             self._close_eyes()
         elif at > self.told and now - at < 0.6:
             self.told = at
-            enemy = chaser(enemies, self.profile.chasers)
+            enemy = chosen.enemy if chosen else None
             started = enemy and self.follower.flee(now, enemy.angle)
             if self.recorder and enemy:
                 self.recorder.event("threat", source_time=at, name=enemy.name, started=started)
