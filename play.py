@@ -79,7 +79,7 @@ class Session:
         self.follower, self.noted = None, 0.0
         self.eyes, self.told = None, float("-inf")
         self.cadence = Cadence(EYES_HZ)
-        self.profile_loop = self.accepted = None
+        self.profile_loop = self.accepted = self.frame_at = None
         if route:
             self._join_route(window.grab(), history)
         self.audio = None
@@ -181,7 +181,7 @@ class Session:
             self.log("route_end", done=False, lost=False, over=True, place=round(f.place, 1))
             self.follower, self.finished = None, "игра окончена"
             return False
-        self._watch_enemies(image, now, time.monotonic())
+        self._watch_enemies(image, now)
         command = f.step(small(image), now)
         if self.recorder:
             self.recorder.event("route", place=f.place, heading=f.heading, search=f.search, fleeing=f.fleeing,
@@ -221,20 +221,22 @@ class Session:
         """Куда повёрнута камера на кадре, снятом в момент at."""
         return next(turn for seen, turn in reversed(self.yaws) if seen <= at or seen == self.yaws[0][0])
 
-    def _watch_enemies(self, image, now, received=None):
+    def _watch_enemies(self, image, now):
         """Показать кадр сети и бежать назад, если впереди тот, кто гонится."""
         if not self.eyes:
             return
-        if self.cadence.due(now):
+        # Онлайн решение может быть принято заметно позже самого снимка.
+        captured = self.frame_at if self.frame_at is not None else now
+        if self.cadence.due(captured):
             if self.recorder:
-                self.submissions[now] = self.recorder.frame
+                self.submissions[captured] = self.recorder.frame
                 if len(self.submissions) > 64:
                     del self.submissions[next(iter(self.submissions))]
-                self.recorder.event("submit", source_time=now)
-            self.eyes.show(image, now)
+                self.recorder.event("submit", source_time=captured)
+            self.eyes.show(image, captured)
         at, enemies = self.eyes.seen
-        if received is not None:
-            now = received
+        if self.frame_at is not None:
+            now = time.monotonic()
         chosen = None
         if at > self.last_result:
             self.last_result = at
@@ -329,6 +331,7 @@ class Session:
             self.hands.release()
             return False
         now = time.monotonic()
+        self.frame_at = now
         self.accepted = None
         if self.profile_loop:
             self.profile_loop.tick(now, TICK)
