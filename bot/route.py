@@ -36,6 +36,8 @@ SHARP = 15             # градусы: круче этого поворачи�
 STILL = 0.8            # с
 DODGE = (1, .4), (1, .8), (-1, 1.6), (-1, .8)   # застряли, хотя место узнаём: обходим препятствие вбок
 DODGE_NEAR = 5         # узлов: это то же препятствие
+AROUND = (1, .8), (1, .8), (-1, 1.6), (-1, .8)     # ходим по кругу: каждый возврат добавляет шаг в сторону
+SLIP = 4, 20           # узлов: очнулись настолько позади, значит вперёд шёл только счётчик. Дальше 20: просто обознались
 SHORT = 0.85           # масштаб: мельче значит, что до узла ещё не дошли
 CLOSER = 0.06          # на столько (логарифм масштаба) вид приближается за один узел бега
 OVER = 0.04            # лишнего приближения (логарифм масштаба) у поворота: проскочили
@@ -325,6 +327,7 @@ class Follower:
         self.key_node, self.off_route = None, False     # чьё нажатие держим; бежим, не зная места
         self.search, self.look_at, self.left = int(lost), 0.0, 0.0    # шагов поиска, когда смотреть, сколько довернуть
         self.dark_node, self.dark_at = -1, 0.0    # у какого узла и с какого времени ждём темноты
+        self.slips, self.slip_node = 0, None     # сколько раз подряд очнулись позади одного и того же места
         self.began, self.dodges, self.dodge_place, self.dodge, self.dodge_until = None, 0, 0.0, "a", 0.0
         self.start = int(start)    # ожидания до места старта не наши
         self.floor = int(start)    # узел последнего сделанного крутого поворота
@@ -682,6 +685,19 @@ class Follower:
         self.best_at = self.dodge_until
         return True
 
+    def _blocked(self, node, now):
+        """Второй раз очнулись позади того же места: прямо не пройти. Обходим сбоку, а если сторона уже известна, сразу."""
+        same = self.slip_node is not None and abs(node - self.slip_node) <= 2 * DODGE_NEAR
+        self.slips, self.slip_node = self.slips + 1 if same else 1, node
+        known = self.route.known_dodge(node)
+        turn = self.slips - (1 if known else 2)
+        if turn < 0:
+            return
+        side, seconds = AROUND[turn % len(AROUND)]
+        self.dodge = "d" if side * (known or -1) > 0 else "a"
+        self.dodge_until = self.best_at = now + seconds
+        self.past = []
+
     def _blind(self, i):
         return self.dim or self.route.nodes[i].dark or self.route.nodes[max(0, i - 5)].dark
 
@@ -730,6 +746,7 @@ class Follower:
             self.fix = fix = self.route.locate(
                 gray, self.place, span, span if self.span > SEARCH_SPAN else min(span, self.next_tap() - int(self.place)))
         if fix:
+            slipped = not recovery and SLIP[0] <= self.place - fix.node <= SLIP[1]
             self.place, self.heading = float(fix.node), self.route.nodes[fix.node].heading - fix.error
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
@@ -738,6 +755,8 @@ class Follower:
                 self.past, self.raw, self.drift = [], None, None
             self._join(fix.node)
             self.best, self.best_at = self.place, now
+            if slipped:
+                self._blocked(fix.node, now)
             return Command()
         self.search += 1
         self.lost = self.search > SEARCH_TURNS
