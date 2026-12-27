@@ -18,6 +18,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
+from bot.cue import Listener, loopback
 from bot.game import GameWindow, Hands, NoInput, WindowsInput
 from bot.motor import Command, Motor
 from bot.policy import Do, decide
@@ -72,6 +73,7 @@ class Session:
         self.eyes, self.eyed, self.told = None, 0.0, float("-inf")
         if route:
             self._join_route(window.grab(), history)
+        self.audio = None
         self.slide_at, self.slide_key = float("-inf"), "d"
         if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
             self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
@@ -101,6 +103,21 @@ class Session:
             self.recorder.event("dispatch", ok=ok, down=sorted(self.hands.down))
         return ok
 
+    def start_audio(self, source=loopback):
+        if self.audio is None:
+            self.audio = Listener(source)
+
+    def _audio_events(self):
+        while self.audio:
+            try:
+                kind, at, data = self.audio.events.get_nowait()
+            except queue.Empty:
+                break
+            data.update(source_time=at, age=round(time.monotonic() - at, 4))
+            self.log(kind, **data)
+            if self.recorder:
+                self.recorder.event(kind, **data)
+
     def _close_eyes(self):
         eyes, self.eyes = self.eyes, None
         if eyes is not None and not eyes.close():
@@ -111,7 +128,14 @@ class Session:
         try:
             self.hands.release()
         finally:
-            self._close_eyes()
+            try:
+                if self.audio:
+                    if not self.audio.close():
+                        self.log("audio_close_timeout")
+                    self._audio_events()
+                    self.audio = None
+            finally:
+                self._close_eyes()
 
     def history(self):
         """Что передать следующей сессии. Попытка кончилась: ничего."""
@@ -270,6 +294,7 @@ class Session:
             return False
         if self.recorder:
             self.recorder.capture(image)
+        self._audio_events()
         self.state = self.state.sense(self.observer.observe(image, now, self.walking))
         while not self.answers.empty():
             answer = self.answers.get()
@@ -357,6 +382,7 @@ def main():
     a.add_argument("--guide", type=Path, help="текст с ориентирами уровня, например guides/west_arcade.txt")
     a.add_argument("--route", type=Path, help="папка маршрута, записанного teach.py")
     a.add_argument("--record-failures", action="store_true", help="кольцевая запись, F7 сохранить")
+    a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--turn-test", action="store_true")
     a.add_argument("--counts-per-degree", type=float, help="чувствительность мыши (иначе из профиля), подобрать через --turn-test")
@@ -366,6 +392,8 @@ def main():
         raise SystemExit("Задайте переменную окружения GEMINI_API_KEY")
     if a.now and not a.control:
         raise SystemExit("--now работает только вместе с --control")
+    if a.audio_cue and a.game != "fnaf":
+        a.error("--audio-cue доступен только для fnaf")
     profile = load(a.game)
     guide = a.guide.read_text(encoding="utf-8") if a.guide else ""
     route = Route(a.route, Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)) if a.route else None
@@ -410,6 +438,8 @@ def main():
                 drive.run("esc:0.08 wait:0.6")
             deadline = time.monotonic() + a.minutes * 60
             session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, recorder=recorder)
+            if a.audio_cue:
+                session.start_audio()
             log("start", objective=a.objective)
         while not pressed(0x78):
             start = time.monotonic()
@@ -428,6 +458,8 @@ def main():
                     session = None
                 else:
                     session = Session(profile, window, hands, log, a.objective, path.with_suffix(""), guide, route, a.offline, history, recorder)
+                    if a.audio_cue:
+                        session.start_audio()
                     history = None
                 log("start" if session else "pause")
                 while ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000:
