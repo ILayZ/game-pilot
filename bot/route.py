@@ -602,6 +602,18 @@ class Follower:
             self.recovery.previous = None
         return Command(frozenset({"w", "shift"}) if go else frozenset(), None, turn)
 
+    def pause_walk(self, now, recover=False):
+        """Время ожидания не превращается в пройденные узлы или застревание."""
+        if self.at is not None and self.reach_node >= 0:
+            self.reach_at += now - self.at
+            self.reach_seen += now - self.at
+        self.at = self.seen_at = self.best_at = now
+        self.past = []
+        if recover:
+            self.search, self.left = 1, 0.
+            self.back = now + BACK_OFF
+            self.look_at = self.back + SEARCH_WAIT
+
     def _passed(self, fix):
         """Проскочили место крутого поворота: вид крупнее показанного. Узел поворота, до которого надо отойти, или None."""
         nodes = self.route.nodes

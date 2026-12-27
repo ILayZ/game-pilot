@@ -28,6 +28,7 @@ from bot import scan
 from bot.reflex import ReflexObserver
 from bot.enemies import Detector, Watcher
 from bot.tracking import Tracker
+from bot.patrol import Patrol
 from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
@@ -63,6 +64,7 @@ class Session:
         self.last_result = float("-inf")
         self.yaw, self.yaws = 0.0, deque([(float("-inf"), 0.0)], maxlen=64)     # (когда поворот виден на экране, сумма градусов)
         self.tracker = Tracker(profile.chasers)
+        self.patrol = Patrol() if profile.name == "fnaf" else None
         if recorder:
             recorder.reset()
             frames = None    # в этом режиме только кольцевая запись
@@ -174,6 +176,22 @@ class Session:
             self.follower.heading -= fix.error
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
 
+    def _yield_to_patrol(self, f, now):
+        if not self.patrol or f.key_node is not None or f.check or f.asked is not None:
+            return False
+        action = self.patrol.action(now, f.fleeing, f.search)
+        if action and action != "hold":
+            event = dict(track=self.patrol.track, place=round(f.place, 1))
+            self.log("guard_" + action, **event)
+            if self.recorder:
+                self.recorder.event("guard_" + action, **event)
+        if action == "stop":
+            self.finished = "охранник всё ещё перекрывает путь"
+            return True
+        if action and not f.fleeing:
+            f.pause_walk(now, recover=action == "recover")
+        return action in ("wait", "hold")
+
     def _follow(self, image, now) -> bool:
         f = self.follower
         if self.offline and self.observer.over(image):
@@ -184,6 +202,12 @@ class Session:
         self._watch_enemies(image, now)
         recovery = f.recovery
         known = set(f.history.confirmed)
+        if self._yield_to_patrol(f, now):
+            self.walking = False
+            if self.finished:
+                self.hands.release()
+                return False
+            return self._dispatch(Command())
         command = f.step(small(image), now)
         if recovery and f.recovery is None:
             self.log("route_recovered", node=f.fix.node, points=f.fix.points,
@@ -255,6 +279,8 @@ class Session:
             turning = abs(yaw - self._yaw(at - .2)) > SPIN
             rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning, yaw)
             chosen = self.tracker.pick(rows)
+            if self.patrol and rows:
+                self.patrol.observe(rows, at, yaw, turning)
             candidates = []
             for i, e in enumerate(enemies):
                 row = rows[i] if rows else None
@@ -442,6 +468,7 @@ def main():
     a.add_argument("--record-failures", action="store_true", help="кольцевая запись, F7 сохранить")
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
+    a.add_argument("--guard-timeout", type=float, default=3., help="секунды ожидания патруля FNAF")
     a.add_argument("--eyes-hz", type=int, choices=(5, 10, 15), default=EYES_HZ)
     a.add_argument("--cv-threads", type=int, choices=range(1, 33))
     a.add_argument("--profile-loop", action="store_true", help="замер тактов по сессиям после 5 с прогрева")
@@ -453,6 +480,8 @@ def main():
         raise SystemExit("Задайте переменную окружения GEMINI_API_KEY")
     if a.now and not a.control:
         raise SystemExit("--now работает только вместе с --control")
+    if not 0 < a.guard_timeout <= 30:
+        a.error("--guard-timeout: от 0 до 30 секунд, не включая 0")
     if a.cv_threads:
         cv2.setNumThreads(a.cv_threads)
     if a.audio_cue and a.game != "fnaf":
@@ -494,6 +523,8 @@ def main():
     def new_session(history=None):
         current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder)
         current.cadence = Cadence(a.eyes_hz)
+        if getattr(current, "patrol", None):
+            current.patrol.timeout = a.guard_timeout
         if a.profile_loop:
             stats = Profile(a.eyes_hz)
             profiles.append(stats)
