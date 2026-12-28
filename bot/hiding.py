@@ -16,7 +16,7 @@ CONFIRM_TIME = 2.5
 MAX_TRIES = 2
 MAX_HIDDEN = 30.0
 CLEAR_TIME = 1.0
-OUT_TIME = 1.0     # the exit prompt stayed on every recorded frame inside, so this long without it means outside
+OUT_TIME = 1.0     # this long without the exit prompt: pushed out, or still inside with the prompt gone (28.12)
 THREAT_MEMORY = 5.0
 
 
@@ -121,7 +121,11 @@ class RouteHiding:
             elif self.gone_since is None:
                 self.gone_since = now
             elif now - self.gone_since >= OUT_TIME:
-                return self._left(now, node, "exit_prompt_lost")
+                if prompt:                   # "hide" is offered only outside
+                    return self._left(now, node, "exit_prompt_lost")
+                self._emit("hide_exit_attempt", now, node, "exit_prompt_lost", enemy_visible=threat is True)
+                self.gone_since = self.gone_last = None
+                return self._hold(now, "leave_hold", self.leave)
             if playing and threat is False and inside:
                 if self.clear_last is None or now - self.clear_last > PROMPT_GAP:
                     self.clear_since = now
