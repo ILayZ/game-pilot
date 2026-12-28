@@ -62,10 +62,11 @@ EYES_HZ = 5     # Гц по умолчанию до замеров на ноут
 
 class Session:
     """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False):
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False, smooth=False):
         self.profile, self.skills = profile, frozenset(profile.taps)
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
+        self.smooth = smooth
         self.submissions = {}
         self.last_result = float("-inf")
         self.yaw, self.yaws = 0.0, deque([(float("-inf"), 0.0)], maxlen=64)     # (когда поворот виден на экране, сумма градусов)
@@ -240,7 +241,7 @@ class Session:
         """Найти себя на маршруте и идти по нему."""
         fix = self.route.locate(small(image))
         self.follower = Follower(self.route, self.profile.press, history=history, initial_fix=fix,
-                                 success=self.observer.done if self.profile.done_template else None)
+                                 success=self.observer.done if self.profile.done_template else None, smooth=self.smooth)
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
 
     def _waits(self, f, now):
@@ -285,7 +286,7 @@ class Session:
         if edge:
             self.route = g.routes.routes[edge.id]
             self.follower = Follower(self.route, self.profile.press, start=0,
-                                     success=self.observer.done if self.profile.done_template else None)
+                                     success=self.observer.done if self.profile.done_template else None, smooth=self.smooth)
             self.shelters = ShelterMemory(self.route, self.observer, self.log) if self.hiding else None
             self.hide_nodes = set()
             self.mission_key = None
@@ -870,6 +871,7 @@ def main():
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--alarm-hide", action="store_true", help="FNAF offline: переждать тревогу охранника в ближайшем укрытии")
     a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
+    a.add_argument("--smooth", action="store_true", help="плавный поворот по маршруту, только обычный ход")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--guard-avoid", action="store_true", help="уходить в сторону от патруля FNAF")
     a.add_argument("--guard-timeout", type=float, default=.6, help="максимум секунд на шаг в сторону")
@@ -888,6 +890,8 @@ def main():
         a.error("--guard-timeout: от 0 до 1 секунды, не включая 0")
     if a.cv_threads:
         cv2.setNumThreads(a.cv_threads)
+    if a.smooth and (not a.route or a.turn_test):
+        a.error("--smooth требует --route")
     if a.alarm_hide and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
         a.error("--alarm-hide требует --game fnaf --offline --route")
     if a.audio_alert and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
@@ -946,7 +950,7 @@ def main():
     profiles = []
     def new_session(history=None):
         current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder,
-                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide)
+                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide, smooth=a.smooth)
         current.cadence = Cadence(a.eyes_hz)
         if a.guard_avoid:
             current.patrol = Patrol(a.guard_timeout)
