@@ -509,6 +509,30 @@ class Follower:
             self.turn_velocity = 0.0
         return command
 
+    def _target_heading(self, index):
+        nodes = self.route.nodes
+        first = nodes[index]
+        if not self.smooth:
+            target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
+            return first.heading if abs(target.heading - first.heading) > SHARP else target.heading
+        headings = [first.heading]
+        if first.hold and not first.tap and not first.after:
+            for node in nodes[index + 1:index + LOOKAHEAD + 1]:
+                if (not node.hold or node.tap or node.after
+                        or abs(node.heading - headings[-1]) > SHARP
+                        or abs(node.heading - first.heading) > SHARP):
+                    break
+                headings.append(node.heading)
+        return sum(headings) / len(headings)
+
+    def _can_advance_stationary(self, node):
+        nodes = self.route.nodes
+        if not self.smooth:
+            return abs(nodes[node + 1].heading - self.heading) < SHARP
+        return (not nodes[node + 1].after and
+                abs(nodes[node].heading - self.heading) < 3 and
+                abs(nodes[node + 1].heading - self.heading) < 3)
+
     def _smooth_turn(self, error, dt):
         if dt <= 0 or error == 0:
             self.turn_velocity = 0.0
@@ -596,7 +620,7 @@ class Follower:
                 nodes[fix.node].heading - fix.error + pending - self.heading) < 60 else 0
             ahead = 1 if fix.scale > 1.08 else 0
             node = fix.node
-            while node + 1 < len(nodes) and not nodes[node].hold and not nodes[node].tap and abs(nodes[node + 1].heading - self.heading) < SHARP:
+            while node + 1 < len(nodes) and not nodes[node].hold and not nodes[node].tap and self._can_advance_stationary(node):
                 node += 1            # здесь только поворачивались, и поворот уже сделан: пора идти, а не стоять
             step = node + ahead - self.place
             if self.place > self.best + 0.5:
@@ -628,11 +652,9 @@ class Follower:
                 return command
         if self._stuck(now):
             return Command(frozenset({self.dodge, "shift"}))
-        target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
-        if abs(target.heading - nodes[index].heading) > SHARP:       # крутой поворот показан на месте: не срезаем
-            target = nodes[index]
-        error = target.heading - self.heading
-        aligned = abs(error) < SHARP
+        error = self._target_heading(index) - self.heading
+        tolerance = 3 if self.smooth and not nodes[index].hold else SHARP
+        aligned = abs(error) < tolerance
         short = self._short(fix, now)
         if short:
             error = nodes[fix.node].heading - self.heading
@@ -662,7 +684,7 @@ class Follower:
         self.heading += turn
         self.turns.append((None, turn))
         go = index
-        while go + 1 < len(nodes) and not nodes[go].hold and not nodes[go].tap and abs(nodes[go + 1].heading - self.heading) < SHARP:
+        while go + 1 < len(nodes) and not nodes[go].hold and not nodes[go].tap and self._can_advance_stationary(go):
             go += 1              # поворот на месте уже сделан: не стоять, а идти, как дальше по показу
         hold = nodes[go].hold if aligned and index < len(nodes) - 1 else frozenset()
         if short and aligned:

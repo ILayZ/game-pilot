@@ -57,3 +57,49 @@ class SmoothAcceleration(unittest.TestCase):
         frame = np.full((360, 576), 20, np.uint8)
         self.assertEqual(follower.step(frame, 0), Command())
         self.assertEqual(follower.step(frame, .05), Command(turn=TURN_SPEED * .05))
+
+
+class SmoothLookahead(unittest.TestCase):
+    def follower(self, headings, *, smooth=True):
+        f = SmoothAcceleration().make_follower(smooth)
+        f.route.nodes = [Node(frozenset({"w"}), h) for h in headings]
+        return f
+
+    def test_cannot_look_past_stationary_tap_wait_or_sharp_node(self):
+        for barrier in ("stationary", "tap", "wait", "sharp"):
+            with self.subTest(barrier=barrier):
+                f = self.follower([0., 8., 10., 12.])
+                n = f.route.nodes[1]
+                if barrier == "stationary":
+                    n.hold = frozenset()
+                elif barrier == "tap":
+                    n.tap = "e"
+                elif barrier == "wait":
+                    n.after = 2.
+                else:
+                    n.heading = 90.
+                self.assertEqual(f._target_heading(0), 0.)
+        f = self.follower([0., 8., 10., 12.])
+        self.assertAlmostEqual(f._target_heading(0), 6.)
+
+    def test_synthetic_zigzag_has_fewer_reversals(self):
+        # +/-10 deg bends with intervening straight nodes. The extra +/-20
+        # edge is a sharp boundary and is deliberately not smoothed across.
+        headings = [0., 10., 0., -10., 10., 0., -10., 0.] * 3
+
+        def turns(smooth):
+            f = self.follower(headings, smooth=smooth)
+            frame = np.full((360, 576), 20, np.uint8)
+            result = []
+            for n in range(len(headings) - 2):
+                at = n * .05
+                f.place = n
+                f.seen_at = at
+                result.append(f.step(frame, at).turn)
+            return result
+
+        def reversals(rows):
+            signs = [x > 0 for x in rows if abs(x) > 1e-8]
+            return sum(a != b for a,b in zip(signs, signs[1:]))
+
+        self.assertLess(reversals(turns(True)), reversals(turns(False)))
