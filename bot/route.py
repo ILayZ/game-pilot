@@ -173,6 +173,9 @@ class Matcher:
 class Route:
     def __init__(self, folder, matcher):
         self.folder, self.matcher = Path(folder), matcher
+        if (self.folder / "graph.json").exists():
+            from .route_graph import GraphError
+            raise GraphError("graph: use the graph loader; refusing to play as a linear route")
         self.nodes, cache, new = [], self.folder / "cache.npz", {}
         dodges = self.folder / "dodges.json"
         self.dodged = json.loads(dodges.read_text(encoding="utf-8")) if dodges.exists() else {}
