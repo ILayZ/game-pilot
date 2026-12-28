@@ -345,6 +345,7 @@ ALARM_RANGE = SHELTER_RANGE
 ALARM_WINDOW = 35.
 ALARM_APPROACH = 8.
 ALARM_FRESH = .6
+ALARM_LOCATE = 4.        # the guard covers the screen: the place is usually known again in about 2 s
 
 
 class GuardAlarm:
@@ -354,6 +355,7 @@ class GuardAlarm:
         self.first = None
         self.latched = False
         self.until = None
+        self.locate_until = float("-inf")
         self.cooldown_until = float("-inf")
         self.target = self.deadline = self.look_until = None
         self.reverse = self.hiding = False
@@ -386,11 +388,16 @@ class GuardAlarm:
         self.first = None
         if self.active or at < self.cooldown_until:
             return
-        self.until = at + ALARM_WINDOW
+        self.until, self.locate_until = at + ALARM_WINDOW, at + ALARM_LOCATE
         self.cooldown_until = self.until
         self.decided = False
         self.log("alarm_start", time=now, source_time=at, node=round(node, 1),
                  angle=guard.angle, height=guard.height, until=self.until)
+
+    def undecided(self, f, memory, now, playing):
+        """No reliable place yet: keep walking the route and choose a little later."""
+        return (not self.decided and memory is not None and now < self.locate_until
+                and (not playing or f.search or f.relock or memory._origin(f, now) is None))
 
     def select(self, f, memory, now):
         self.decided = True

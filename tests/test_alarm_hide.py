@@ -60,6 +60,40 @@ class AlarmIntegration(unittest.TestCase):
         self.assertEqual(self.session.alarm.target, 25)
         self.assertFalse(self.f.fleeing)
 
+    def alarm_without_a_fix(self):
+        """Охранник закрыл весь экран: место в этот момент не узнать."""
+        self.session.shelters.nodes.add(25)
+        for t in (10., 10.2):
+            self.tick(t, enemies=enemy("guard", height=.95))
+        self.assertTrue(self.session.alarm.active)
+
+    def test_waits_for_a_fix_after_the_guard_covers_the_screen(self):
+        self.alarm_without_a_fix()
+        self.assertNotIn("alarm_skip", [k for k, _ in self.events])
+        self.f.search = 1
+        self.assertEqual(self.tick(11.)[1], {"w"})             # идём, а не стоим
+        self.tick(11.5, playing=False)
+        self.f.search = 0
+        self.session.shelters.observe(12.1, Fix(20, 35, 0, 1), False)
+        self.tick(12.2)
+        self.assertEqual(self.session.alarm.target, 25)
+        self.assertNotIn("alarm_skip", [k for k, _ in self.events])
+
+    def test_gives_up_when_the_place_stays_unknown(self):
+        self.alarm_without_a_fix()
+        for t in (11., 12., 13., 14., 14.4):
+            self.assertEqual(self.tick(t)[1], {"w"})
+        self.session.shelters.observe(14.5, Fix(20, 35, 0, 1), False)
+        self.tick(14.6)
+        self.assertIsNone(self.session.alarm.target)
+        self.assertEqual([k for k, _ in self.events].count("alarm_skip"), 1)
+
+    def test_chase_before_the_fix_drops_the_plan(self):
+        self.alarm_without_a_fix()
+        self.tick(10.6, enemies=enemy())
+        self.assertTrue(self.f.fleeing)
+        self.assertIn("alarm_skip", [k for k, _ in self.events])
+
     def test_reverse_corridor_rejects_unsuitable_path(self):
         self.f.route.nodes[17].tap = "e"
         self.start(15)

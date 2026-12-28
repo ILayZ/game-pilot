@@ -565,6 +565,8 @@ class Session:
         pending = (f.key_node is not None or f.check is not None or f.asked is not None
                    or f.history.pending or self.rest is not None
                    or (reflex and reflex.use_since is not None))
+        if not (pending or f.fleeing or f.recovery) and a.undecided(f, self.shelters, now, reflex and reflex.playing):
+            return False, None
         if pending or (f.fleeing or f.recovery or f.search or f.relock) and not a.reverse:
             if not a.decided or a.target is not None:
                 self._alarm_abort(f, now, "press_pending" if pending else "visual_priority")
@@ -618,7 +620,6 @@ class Session:
         if f.recovery:
             f.recovery.previous = None
         return True, Command(turn=turn)
-
 
     def _yaw(self, at):
         """Куда повёрнута камера на кадре, снятом в момент at."""
