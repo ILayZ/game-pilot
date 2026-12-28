@@ -125,7 +125,7 @@ class DangerAlert:
         self.started = self.until = None
         self.rearm_at = float("-inf")
         self.spent = False
-        self.last_action = None
+        self.logged_actions = set()
 
     @property
     def active(self):
@@ -144,13 +144,14 @@ class DangerAlert:
             return False
         self.started, self.until = at, at + ALERT_DURATION
         self.rearm_at = self.until + ALERT_COOLDOWN
-        self.spent, self.last_action = False, None
+        self.spent = False
+        self.logged_actions.clear()
         self.log("alert_start", time=now, source_time=at, expires=self.until, score=score)
         return True
 
     def action(self, now, action, **data):
-        if self.active and action != self.last_action:
-            self.last_action = action
+        if self.active and action not in self.logged_actions:
+            self.logged_actions.add(action)
             self.log("alert_action", time=now, action=action, **data)
 
     def spend(self, now, action, **data):

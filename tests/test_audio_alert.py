@@ -16,6 +16,32 @@ from tests.test_game import Fake
 from tests.test_play import Window
 
 
+class AlertActionLogTest(unittest.TestCase):
+    def test_records_first_occurrence_of_each_action_per_alert(self):
+        from bot.cue import DangerAlert
+        events = []
+        alert = DangerAlert(lambda kind, **data: events.append((kind, data)))
+        self.assertTrue(alert.offer(10., 10., .8, 10.))
+        alert.action(10.1, 'follow_route', known_shelter=None)
+        alert.action(10.2, 'visual_priority')
+        alert.action(10.3, 'follow_route', known_shelter=None)
+        alert.action(10.4, 'visual_priority')
+        alert.spend(10.5, 'hide_attempt')
+        self.assertTrue(alert.spent)
+        alert.advance(30.)
+        self.assertFalse(alert.active)
+        self.assertTrue(alert.offer(35., 35., .8, 10.))
+        self.assertFalse(alert.spent)
+        alert.action(35.1, 'follow_route', known_shelter=21)
+        actions = [data for kind, data in events if kind == 'alert_action']
+        self.assertEqual([(data['time'], data['action']) for data in actions], [
+            (10.1, 'follow_route'), (10.2, 'visual_priority'),
+            (10.5, 'hide_attempt'), (35.1, 'follow_route')])
+        self.assertEqual(actions[-1]['known_shelter'], 21)
+        self.assertEqual(sum(kind == 'alert_start' for kind, _ in events), 2)
+        self.assertEqual(sum(kind == 'alert_end' for kind, _ in events), 1)
+
+
 class AudioAlertTest(unittest.TestCase):
     def make(self, flag=True, device=True):
         window, sink, events = Window(), Fake(), []

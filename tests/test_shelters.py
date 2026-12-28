@@ -63,6 +63,54 @@ class MemoryTest(unittest.TestCase):
         m.begin_escape(f, 10)
         self.assertIsNone(m.target)
 
+    def test_reverse_corridor_allows_turn_only_nodes(self):
+        m = self.memory()
+        m.nodes.add(15)
+        self.f.route.nodes[17].hold = frozenset()
+        self.f.route.nodes[17].heading = 10
+        self.f.fix = Fix(20, 35, 0, 1)
+        m.observe(9.9, self.f.fix, False)
+        self.f.flee(10)
+        m.begin_escape(self.f, 10)
+        self.assertEqual(m.target, 15)
+
+    def test_reverse_corridor_rejects_taps_sideways_and_backward_motion(self):
+        for hold, tap, heading in (({"w"}, "e", 0), ({"a"}, None, 0),
+                                   ({"w", "d"}, None, 0), ({"w", "s"}, None, 0),
+                                   (set(), None, 90)):
+            with self.subTest(hold=hold, tap=tap, heading=heading):
+                m = self.memory()
+                m.nodes.add(15)
+                node = self.f.route.nodes[17]
+                node.hold, node.tap, node.heading = frozenset(hold), tap, heading
+                m.observe(9.9, Fix(20, 35, 0, 1), False)
+                m.begin_escape(self.f, 10)
+                self.assertIsNone(m.target)
+
+    def test_recent_strong_fix_survives_missing_or_weak_observation(self):
+        m = self.memory()
+        m.nodes.add(15)
+        strong = Fix(20, 35, 0, 1)
+        m.observe(9.7, strong, False)
+        m.observe(9.8, None, False)
+        m.observe(9.9, Fix(30, 15, 0, 1), True)
+        self.assertEqual((m.fix, m.fix_at), (strong, 9.7))
+        self.f.flee(10)
+        m.begin_escape(self.f, 10)
+        self.assertEqual(m.target, 15)
+        self.assertEqual(m.nodes, {15})
+
+    def test_missing_observations_never_extend_strong_fix_age(self):
+        m = self.memory()
+        m.nodes.add(15)
+        m.observe(9.4, Fix(20, 35, 0, 1), False)
+        m.observe(9.7, None, False)
+        m.observe(9.9, None, False)
+        m.observe(10., Fix(20, 15, 0, 1), False)
+        self.f.flee(10.1)
+        m.begin_escape(self.f, 10.1)
+        self.assertIsNone(m.target)
+
     def test_nearby_target_does_not_brake_during_visible_or_unknown_threat(self):
         m = self.memory()
         m.nodes.add(15)

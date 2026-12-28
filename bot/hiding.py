@@ -202,7 +202,13 @@ class ShelterMemory:
     def observe(self, now, fix, prompt):
         """Learn only stable visual prompts paired with strong localization."""
         strong = (fix is not None and fix.points >= MEMORY_POINTS and .8 <= fix.scale <= 1.25)
-        self.fix, self.fix_at = (fix, now) if strong else (None, None)
+        # A miss/weak match must not erase or renew the last reliable pose.
+        # It is an escape-target hint only; learning still requires a strong
+        # fix paired with the current live prompt.
+        if strong:
+            self.fix, self.fix_at = fix, now
+        elif self.fix_at is not None and not 0 <= now - self.fix_at <= PROMPT_GAP:
+            self.fix = self.fix_at = None
         if not prompt or not strong:
             self.first = self.last = self.last_node = None
             return
@@ -245,8 +251,9 @@ class ShelterMemory:
             if not f.start <= i <= origin or not 1 <= origin - i <= SHELTER_RANGE:
                 continue
             corridor = f.route.nodes[i:origin + 1]
-            # Do not reverse through an interaction or unverified corner.
-            if (any(n.tap or "w" not in n.hold for n in corridor[1:]) or
+            # A turn-only node is traversable; an interaction, side/backward
+            # motion, or a sharp corner is not a verified reverse corridor.
+            if (any(n.tap or not n.hold <= {"w", "shift"} for n in corridor[1:]) or
                     any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > SHARP * 3 for n in corridor)):
                 continue
             self.target = i

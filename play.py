@@ -32,6 +32,7 @@ from bot.tracking import Tracker
 from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
+from bot.west_arcade import Mission, Resume
 from bot.state import BotState, Scene, View
 from bot.strategist import PASSED, SCAN_MODEL, DailyLimit, ask, describe, encode, look, model
 
@@ -77,6 +78,13 @@ class Session:
         self.lost = 0                   # ответов «не игра» подряд, обзор их не обнуляет
         self.scan, self.ways = None, queue.Queue()
         self.route, self.offline = route, offline      # offline: Gemini не спрашиваем совсем
+        self.mission_key = None
+        self.mission = Mission.load(route) if profile.name == "fnaf" and route else None
+        if isinstance(history, Resume):
+            if self.mission and not history.mission.ended and history.history.route is route:
+                self.mission, history = history.mission, history.history
+            else:
+                history = None
         self.follower, self.noted = None, 0.0
         self.hiding = (RouteHiding(profile.taps[Do.HIDE], profile.taps[Do.LEAVE_HIDING], profile.press, self.log)
                        if offline and profile.hide_template and profile.exit_template
@@ -189,7 +197,17 @@ class Session:
     def history(self):
         """Что передать следующей сессии. Попытка кончилась: ничего."""
         over = self.state.view is not None and self.state.view.scene is Scene.GAMEOVER
-        return None if self.finished or over or not self.follower else self.follower.history
+        if self.finished or over or not self.follower:
+            return None
+        if self.mission:
+            return None if self.mission.ended else Resume(self.follower.history, self.mission)
+        return self.follower.history
+
+    def _mission_event(self, data):
+        if data:
+            self.log("mission", **data)
+            if self.recorder:
+                self.recorder.event("mission", **data)
 
     def _join_route(self, image, history):
         """Найти себя на маршруте и идти по нему."""
@@ -207,6 +225,8 @@ class Session:
             if self.hiding and self.hiding.active:
                 self.log("hide_failed", time=now, node=round(f.place, 1), reason="game_over",
                          phase=self.hiding.phase)
+            if self.mission:
+                self._mission_event(self.mission.end())
             self.log("route_end", done=False, lost=False, over=True, place=round(f.place, 1))
             self.follower, self.finished = None, "игра окончена"
             return False
@@ -270,7 +290,8 @@ class Session:
         if f.done or f.lost:
             unresolved = sorted((f.history.skipped | f.history.pending) - f.history.confirmed)
             self.log("route_end", done=f.done and not unresolved, lost=f.lost, place=round(f.place, 1),
-                     unresolved=unresolved, held=sorted(f.history.held))
+                     unresolved=unresolved, held=sorted(f.history.held),
+                     **({"mission": self.mission.summary()} if self.mission else {}))
             self.follower = None
             if self.offline:
                 self.finished = "маршрут пройден" if f.done else "потерял маршрут"
@@ -285,8 +306,16 @@ class Session:
         f.recovery_events.clear()
 
     def _log_confirmed(self, f, known):
+        # Both ordinary route ticks and hiding ticks may confirm a previously
+        # pending route press. Shelter E never changes f.key_node.
         for node in sorted(f.history.confirmed - known):
+            if self.mission:
+                self._mission_event(self.mission.confirm(node))
             self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0))
+        if self.mission:
+            if f.key_node is not None and f.key_node != self.mission_key:
+                self._mission_event(self.mission.press(f.key_node))
+            self.mission_key = f.key_node
 
     def _hide_route(self, f, now):
         h = self.hiding
@@ -476,6 +505,12 @@ class Session:
         if self.recorder:
             self.recorder.capture(image)
         self._audio_events()
+        if self.mission:
+            self.mission.advance()
+            if self.mission.frame == 1:
+                self._mission_event(self.mission.event("started"))
+            if self.mission.final and self.mission.template is not None and not self.mission.complete:
+                self._mission_event(self.mission.observe(small(image)))
         self.state = self.state.sense(self.observer.observe(image, now, self.walking))
         while not self.answers.empty():
             answer = self.answers.get()
@@ -485,6 +520,9 @@ class Session:
                 if (self.recorder and answer.view.scene is Scene.GAMEOVER
                         and (not self.state.view or self.state.view.scene is not Scene.GAMEOVER)):
                     self.recorder.trigger("game_over")
+                if self.mission and answer.view.scene is Scene.GAMEOVER and not self.mission.ended:
+                    self._mission_event(self.mission.end())
+                    self.follower = None
                 self.state = self.state.see(answer.view)
                 self.lost = self.lost + 1 if answer.view.scene is Scene.OTHER else 0
         if self.lost >= LOST_VIEWS:
@@ -647,6 +685,9 @@ def main():
             if deadline and start >= deadline:
                 print("Время вышло.")
                 break
+            if session is None and isinstance(history, Resume) and pressed(0x75) and window.focused():
+                log("mission", **history.mission.end("new_attempt"))
+                history = None
             if pressed(0x77) and window.focused():
                 hands.release()
                 deadline = deadline or start + a.minutes * 60
@@ -662,6 +703,8 @@ def main():
                     if a.audio_cue or a.audio_alert:
                         session.start_audio()
                     history = None
+                if isinstance(history, Resume):
+                    pressed(0x75)  # сбросить F6, нажатую до паузы
                 log("start" if session else "pause")
                 while ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000:
                     time.sleep(0.01)
