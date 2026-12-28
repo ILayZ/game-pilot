@@ -102,11 +102,33 @@ class HidingTest(unittest.TestCase):
         for t in (11.1, 11.3, 11.5):              # menu or static tells nothing
             self.tick(t, playing=False)
         self.assertEqual(self.session.hiding.phase, "hidden")
-        for i in range(8):
+        for i in range(12):                       # a second of doubt, one press of the exit key
             self.tick(11.7 + .2 * i)
         self.assertEqual(self.session.hiding.phase, "idle")
         self.assertTrue(self.f.recovery)
-        self.assertIn(("hide_left", "exit_prompt_lost"), [(k, d.get("reason")) for k, d in self.events])
+        self.assertIn(("hide_exit_attempt", "exit_prompt_lost"), [(k, d.get("reason")) for k, d in self.events])
+
+    def test_exit_prompt_lost_inside_presses_exit_before_walking(self):
+        # 28.12 (074005): подсказка пропала на девятой секунде, а мы всё ещё в коляске
+        self.f.flee(0)
+        for t, seen in ((0, dict(hide=True)), (.2, dict(hide=True)), (.7, {}), (.75, dict(exit=True))):
+            self.tick(t, **seen)
+        self.assertEqual(self.session.hiding.phase, "hidden")
+        self.tick(3, exit=True)
+        self.tick(3.1)
+        self.assertEqual(self.tick(4.2)[1], {"e"})
+        self.assertEqual(self.tick(4.5)[1], {"e"})          # держим полное время
+        for t in (4.7, 4.8, 5.0):
+            self.tick(t)
+        self.assertEqual(self.session.hiding.phase, "idle")
+        self.assertIsNone(self.session.hiding.failure)
+
+    def test_seen_from_outside_does_not_climb_back(self):
+        self.f.flee(0)
+        for t, seen in ((0, dict(hide=True)), (.2, dict(hide=True)), (.7, {}), (.75, dict(exit=True)), (3, dict(hide=True))):
+            self.tick(t, **seen)
+        self.assertNotIn("e", self.tick(4.2, hide=True)[1])
+        self.assertEqual(self.session.hiding.phase, "idle")
 
     def test_button_answer_that_arrives_while_hiding_counts(self):
         self.f.route.nodes[20].tap = "e"
