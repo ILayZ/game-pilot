@@ -135,25 +135,26 @@ class Hands:
     def apply(self, command, until=None):
         """False, если вводить уже нельзя: тогда всё отпущено."""
         self.last_segments = []
+        smooth = getattr(command, "smooth", False)
         if not self.allowed():
             self.release()
             return False
         for name in self.down - command.hold:
             self._up(name)
         for name in command.hold - self.down:
-            if command.smooth and not self.allowed():
+            if smooth and not self.allowed():
                 self.release()
                 return False
             self._down(name)
         if command.tap and command.tap not in self.down:
-            if command.smooth and not self.allowed():
+            if smooth and not self.allowed():
                 self.release()
                 return False
             self._down(command.tap)     # отпустится на следующем шаге, примерно через 50 мс
         exact = command.turn * self.scale + self.rest
         left = round(exact)
         self.rest = exact - left        # доля отсчёта, довернём на следующем шаге
-        if command.smooth and left:
+        if smooth and left:
             return self._smooth_move(left, until)
         while left:                     # прежняя отправка для побега, кнопок, поиска и выключенного флага
             dx = max(-MAX_MOUSE, min(MAX_MOUSE, left))

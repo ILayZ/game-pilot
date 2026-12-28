@@ -180,7 +180,7 @@ class Session:
             stats.add("policy", dispatch - self.captured)
         ok = False
         try:
-            if command.smooth:
+            if getattr(command, "smooth", False):
                 end = self.frame_at + TICK - .005 if self.frame_at is not None else None
                 ok = self.hands.apply(command, until=end)
             else:
