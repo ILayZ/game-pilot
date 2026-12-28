@@ -51,6 +51,7 @@ class SearchTest(unittest.TestCase):
 
     def test_strong_match_goes_on_from_memory(self):
         """Прогон 20261228_030708: узел 81 узнан по 99 точкам, дальше узнаваний нет. Стоять нельзя, надо идти."""
+        self.f.route.matcher.pairs = lambda *_: None      # вид меняется: не упёрлись
         self.locate.return_value = Fix(283, 99, 0, 1)
         self.f.step(self.a, 0)
         self.locate.return_value = None
