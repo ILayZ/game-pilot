@@ -132,8 +132,9 @@ def main():
         drive.check()   # series must never take back focus after user switched windows
     else:
         drive.focus()
-    paused = eyes.paused(window.grab())
-    if not paused and any(white(window.grab(), y, (440, 710)) for y in OVER):
+    image = window.grab()
+    paused = eyes.paused(image)
+    if not paused and eyes.over(image):
         choose(drive, OVER, 0, (440, 710))
         drive.run("wait:12")
         return arrive(drive, eyes)
