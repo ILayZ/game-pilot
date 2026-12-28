@@ -13,6 +13,7 @@ import platform
 from pathlib import Path
 import queue
 import subprocess
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -67,6 +68,17 @@ def file_hash(path):
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def executable_hash(path):
+    try:
+        return file_hash(path)
+    except OSError as e:
+        # A Microsoft Store Python is started through an alias that cannot be read
+        # as a file. For our own interpreter the real file is known; others are refused.
+        if Path(path) == Path(sys.executable).resolve():
+            return file_hash(psutil.Process().exe())
+        raise BenchError("cannot read the executable; use its real path or a venv, not an app alias") from e
 
 
 def local_file(root, name, *, contained=False):
@@ -210,7 +222,7 @@ def preflight(config, root):
         hashes.append(actual)
     # Path/argv are bound by hash but never copied into output reports.
     identity = {k: config[k] for k in ("arm", "runtime", "quantization", "threads")}
-    identity.update({"artifact_sha256": hashes, "executable_sha256": file_hash(exe),
+    identity.update({"artifact_sha256": hashes, "executable_sha256": executable_hash(exe),
                      "argv_sha256": digest(command), "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(),
                      "resolution": list(RESOLUTION), "max_tokens": 96, "context": 1024, "seed": 0})
     # Do not resolve the invocation path: a Python venv may use a symlink to

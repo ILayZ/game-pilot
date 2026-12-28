@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from PIL import Image
 
 import vlm_bench as b
@@ -121,6 +122,20 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(metrics["threat"]["fn"],1)
         self.assertEqual(metrics["threat"]["fp"],1)
         self.assertEqual(metrics["scene"]["total"],3)
+
+    def test_store_python_alias_is_hashed_through_the_real_executable(self):
+        # Python из магазина Microsoft запускается через ярлык, который нельзя открыть как файл.
+        real=b.file_hash
+        alias=Path(sys.executable).resolve()
+        target=self.root/"real.exe"; target.write_bytes(b"real")
+        other=self.root/"other.exe"; other.write_bytes(b"")
+        def unreadable(path):
+            if Path(path) in (alias,other.resolve()): raise OSError(22,"Invalid argument")
+            return real(path)
+        with patch.object(b,"file_hash",unreadable), patch.object(b.psutil.Process,"exe",return_value=str(target)):
+            _,identity=b.preflight(self.config(),self.root)
+            self.assertEqual(identity["executable_sha256"],real(target))
+            with self.assertRaises(b.BenchError): b.preflight({**self.config(),"command":[str(other)]},self.root)
 
 
 if __name__ == '__main__': unittest.main()
