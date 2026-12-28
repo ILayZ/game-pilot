@@ -501,6 +501,7 @@ class Follower:
             self.tap_from = i + 1
 
     def step(self, gray, now, delay=0.12) -> Command:
+        self.taught_wait = False
         self.gray = gray
         nodes, dt = self.route.nodes, 0.0 if self.at is None else min(now - self.at, 0.3)
         # Команда прошлого такта ушла в его конце, а такт в темноте длится до 0,4 с: на этом кадре её ещё не видно.
@@ -585,6 +586,7 @@ class Follower:
                 return Command(frozenset({"s"}))
         index = int(min(self.place, len(nodes) - 1))
         if now - self.began < max((n.after for n in nodes[self.start:index + 1]), default=0.0):     # узел с ожиданием могли и перескочить
+            self.taught_wait = True
             self.seen_at = self.best_at = now
             self.past = []
             return Command()

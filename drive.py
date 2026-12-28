@@ -22,9 +22,10 @@ OUT = Path(__file__).parent / "runs"
 
 
 class Drive:
-    def __init__(self, scale, window=None):      # "[streaming]" подходит и Big Picture, и самой игре
+    def __init__(self, scale, window=None, cancelled=None):      # "[streaming]" подходит и Big Picture, и самой игре
         self.window = window or game.GameWindow(("streaming_client.exe",), "[streaming]")
         self.input, self.scale = WindowsInput(), scale
+        self.cancelled = cancelled
         self.down, self.shots = [], []
 
     def focus(self):
@@ -64,8 +65,20 @@ class Drive:
             self.down.clear()
 
     def check(self):
+        if self.cancelled is not None and self.cancelled():
+            raise SystemExit("Попытка остановлена")
         if not self.window.focused():
             raise SystemExit("Окно трансляции потеряло фокус, остановка")
+
+    def wait(self, seconds):
+        if self.cancelled is None:
+            time.sleep(seconds)
+            return
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.check()
+            time.sleep(min(.05, max(0., end-time.monotonic())))
+        self.check()
 
     def rotate(self, degrees, vertical=False):
         total, sent, steps = degrees * self.scale, 0, max(1, int(abs(degrees) / 6))
@@ -88,7 +101,7 @@ class Drive:
             elif what == "center":
                 self.window.center_cursor()
             elif what == "wait":
-                time.sleep(amount)
+                self.wait(amount)
             elif what in ("turn", "look"):
                 self.rotate(amount, what == "look")
             else:
