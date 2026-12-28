@@ -15,7 +15,7 @@ class Synthetic:
 
     def look(self, image):
         time.sleep(.020)
-        return enemy("chica" if 1 < time.monotonic() - self.began < 1.5 else "guard")
+        return enemy() if 1 < time.monotonic() - self.began < 1.5 else enemy("guard", 32)
 
 
 def run(hz):
