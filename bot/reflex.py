@@ -50,6 +50,22 @@ class ReflexObserver:
         white = (image[y0:y1, x0:x1].min(2) > 150).astype(np.uint8) * 255
         return bool(cv2.matchTemplate(white, self.template, cv2.TM_CCOEFF_NORMED).max() >= PROMPT_SCORE)
 
+    def route_hide_prompt(self, gray) -> bool:
+        """High-confidence candidate on a 576x360 taught grayscale frame.
+
+        The live detector still controls entry. Matching the specific hide
+        prompt twice in succession only seeds local route memory.
+        """
+        if self.template is None or gray.shape != (360, 576):
+            return False
+        x0, y0, x1, y1 = self.area
+        # Preserve half-pixel origin by cropping an enclosing even rectangle.
+        crop = gray[y0//2:(y1+1)//2, x0//2:(x1+1)//2]
+        up = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+        area = up[y0%2:y0%2+y1-y0, x0%2:x0%2+x1-x0]
+        white = (area > 150).astype(np.uint8) * 255
+        return bool(cv2.matchTemplate(white, self.template, cv2.TM_CCOEFF_NORMED).max() >= .80)
+
     @staticmethod
     def _found(image, template, area) -> bool:
         if template is None:

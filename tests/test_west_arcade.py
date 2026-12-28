@@ -92,6 +92,37 @@ class MissionTest(unittest.TestCase):
         self.assertIn("confirmed", [d["reason"] for d in logs])
         self.assertTrue(all("frame_id" in d and "attempt" in d for d in logs))
 
+    def test_route_confirmation_while_hiding_updates_mission_not_shelter_press(self):
+        from tests.test_hiding import HidingTest
+        from tests.encounters import enemy
+        fixture = HidingTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        s, f = fixture.session, fixture.f
+        mission = s.mission = Mission({20: "breaker_1"})
+        f.route.nodes[20].tap = "e"
+        f.history.pending.add(20)
+        f.success = lambda gray: int(gray[0, 0] > 250)
+        f.asked = 20
+        mission.advance()
+        mission.press(20)
+        mission.advance()
+        fixture.tick(10., hide=True, enemies=enemy())
+        fixture.tick(10.2, hide=True, enemies=enemy())
+        fixture.tick(10.7, exit=True)
+        fixture.tick(10.9, exit=True)
+        self.assertEqual(mission.pending[0], 20)
+        self.assertEqual(mission.summary()["breakers"], 0)
+        fixture.window.image[:] = 255
+        fixture.tick(11.1, exit=True)
+        self.assertEqual(mission.summary()["breakers"], 1)
+        self.assertIsNone(mission.pending)
+        self.assertEqual([d["reason"] for k, d in fixture.events if k == "mission"], ["confirmed"])
+        s.observer.over = lambda image: True
+        self.assertFalse(s._follow(fixture.window.image, 11.2))
+        self.assertTrue(mission.ended)
+        self.assertIn("hide_failed", [k for k, d in fixture.events])
+
     def test_route_end_is_not_mission_completion(self):
         s = session_for(None)
         self.addCleanup(s.close)
