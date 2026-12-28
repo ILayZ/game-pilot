@@ -147,6 +147,12 @@ class RecordedInput:
         self.backend.key(name, pressed)
         self.rec.event("key", key=name, pressed=pressed, control=self.control)
 
+    def click_at(self, point, allowed):
+        ok = self.backend.click_at(point, allowed)
+        if ok:
+            self.rec.event("click", point=point, control=self.control)
+        return ok
+
     def move(self, dx):
         self.backend.move(dx)
         self.rec.event("move", dx=dx, control=self.control)
