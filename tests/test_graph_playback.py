@@ -146,6 +146,23 @@ class GraphPlaybackTest(unittest.TestCase):
         self.assertIsNone(self.start("start", 33))
         self.assertIsNotNone(self.run.failure)
 
+    def seen_once(self):
+        """An enemy flashes on the way to the junction."""
+        self.start("start", 0)
+        self.run.observe_threat(1, True)
+
+    def test_threat_without_a_taught_escape_goes_on_with_the_mission(self):
+        self.seen_once()
+        self.finish("junction", 2)
+        self.assertEqual(self.start("junction", 2), "goal")
+        self.assertIsNone(self.run.failure)
+
+    def test_threat_is_forgotten_after_a_long_calm(self):
+        self.run.observe_threat(0, True)
+        for k in range(1, 13):
+            self.run.observe_threat(.5 * k, False)
+        self.assertEqual(self.start("start", 6), "main")
+
 class RealAnchorTest(unittest.TestCase):
     def test_graph_uses_actual_sift_endpoint_images(self):
         import json

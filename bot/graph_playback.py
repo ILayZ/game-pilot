@@ -101,6 +101,10 @@ class GraphRun:
         elif threat is False and self.calm_since is None:
             self.calm_since = now
 
+    def _calm(self, now):
+        return (self.threat is False and 0 <= now - self.threat_at <= FRESH_THREAT
+                and self.calm_since is not None and now - self.calm_since >= CALM_SECONDS)
+
     def _wait(self, now, reason):
         if self.wait_since is None:
             self.wait_since = now
@@ -126,13 +130,16 @@ class GraphRun:
         if self.failure or self.done or self.active:
             return None
         if self.escaping and self.graph.anchors[self.anchor].safe_wait:
-            fresh_clear = self.threat is False and 0 <= now - self.threat_at <= FRESH_THREAT
-            if not (fresh_clear and self.calm_since is not None
-                    and now - self.calm_since >= CALM_SECONDS):
+            if not self._calm(now):
                 return self._wait(now, "safe_wait")
             self.escaping, self.calm_since = False, None
+        elif self.escaping and self._calm(now):
+            self.escaping = False       # the enemy was passed long ago on the previous edge
+        # Without a taught escape from here the bot goes on: standing still beside an enemy is worse.
+        # An escape that exists but is exhausted or blocked still ends in a bounded wait.
+        escape = self.escaping and plan(self.graph, self.anchor, self.confirmed, {}, now, {}, escape=True) is not None
         path = plan(self.graph, self.anchor, self.confirmed, self.blocked, now,
-                    self.visits, escape=self.escaping)
+                    self.visits, escape=escape)
         if not path:
             return self._wait(now, "no_eligible_path")
         edge = path[0]
@@ -141,7 +148,7 @@ class GraphRun:
         self.active, self.edge_started = edge, now
         self.visits[edge.id] = self.visits.get(edge.id, 0) + 1
         self.log("graph_edge", edge=edge.id, source=edge.source, target=edge.target,
-                 reason="escape" if self.escaping else ("replan" if self.replans else "mission"),
+                 reason="escape" if escape else ("replan" if self.replans else "mission"),
                  path=[e.id for e in path], replans=self.replans, attempt=self.visits[edge.id],
                  **costs(edge))
         self._reset_wait()
