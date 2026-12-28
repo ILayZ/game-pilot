@@ -107,8 +107,9 @@ def main():
     window = GameWindow(PROFILE.processes, PROFILE.title)
     drive, eyes = Drive(PROFILE.counts_per_degree, window), ReflexObserver(PROFILE)
     drive.focus()
-    paused = eyes.paused(window.grab())
-    if not paused and any(white(window.grab(), y, (440, 710)) for y in OVER):
+    image = window.grab()
+    paused = eyes.paused(image)
+    if not paused and eyes.over(image):
         choose(drive, OVER, 0, (440, 710))
         drive.run("wait:12")
         return arrive(drive, eyes)
