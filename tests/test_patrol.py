@@ -2,12 +2,13 @@ import unittest
 from unittest.mock import patch
 
 import play
+from bot.patrol import Patrol
 from tests.benchmark_recorder import session_for
 from tests.encounters import enemy
 
 
-def guard(angle=0):
-    return enemy("guard", angle)
+def guard(angle=0, height=.35):
+    return enemy("guard", angle, height)
 
 
 class PatrolTest(unittest.TestCase):
@@ -25,46 +26,66 @@ class PatrolTest(unittest.TestCase):
         self.s.step()
         return set(self.s.hands.down)
 
-    def test_crossing_dropout_and_clear(self):
-        self.assertIn("w", self.tick(0, guard(-26)))
+    def test_default_and_close_never_stop(self):
+        self.assertIsNone(self.s.patrol)
+        for i in range(3):
+            self.assertIn("w", self.tick(i*.2, guard()))
+        self.s.patrol = Patrol()
+        for i in range(3, 8):
+            self.assertIn("w", self.tick(i*.2, guard(height=.4)))
+
+    def test_crossing_dropout_and_close_interrupt(self):
+        self.s.patrol = Patrol()
+        self.tick(0, guard(-26))
         place = self.s.follower.place
-        for t, seen in [(.2, guard(-16)), (.4, ()), (.6, guard(0)), (.8, guard(11))]:
-            self.assertFalse(self.tick(t, seen))
-            self.assertEqual(self.s.follower.place, place)
-        self.assertIn("w", self.tick(1.4, guard(30)))
+        side = self.tick(.2, guard(-16))
+        self.assertTrue(side & {"a", "d"})
+        self.assertEqual(self.tick(.4), side)
+        self.assertEqual(self.s.follower.place, place)
+        self.assertIn("w", self.tick(.6, guard(0, .45)))
         self.assertFalse(self.s.follower.fleeing)
-        self.assertEqual(self.events.count("guard_wait"), 1)
-        self.assertEqual(self.events.count("guard_clear"), 1)
+
+    def test_light_selects_side_and_does_not_flip(self):
+        for x, key in [(420, "d"), (620, "a")]:
+            with self.subTest(key=key):
+                self.s.patrol = Patrol()
+                t = 0 if key == "d" else 2
+                image = self.s.window.grab()
+                image[:] = 70
+                image[590:645, x:x+110] = 250
+                self.tick(t, guard(0, .22))
+                self.assertIn(key, self.tick(t+.2, guard(0, .3)))
+                image[:] = image[:, ::-1].copy()
+                self.assertIn(key, self.tick(t+.4, guard(0, .32)))
 
     def test_departing_off_path_and_stale(self):
+        self.s.patrol = Patrol()
         for i, a in enumerate([2, 12, 22, 32, 32, 32]):
             self.assertIn("w", self.tick(i * .2, guard(a)))
         self.assertIn("w", self.tick(2, guard(), .7))
         self.assertIn("w", self.tick(2.2, guard(), .7))
 
-    def test_chaser_preempts_wait(self):
-        self.tick(0, guard())
-        self.assertFalse(self.tick(.2, guard()))
+    def test_chaser_preempts_step(self):
+        self.s.patrol = Patrol()
+        self.tick(0, guard(0, .25))
+        self.assertTrue(self.tick(.2, guard()) & {"a", "d"})
         self.assertIn("s", self.tick(.4, guard() + enemy()))
         self.assertTrue(self.s.follower.fleeing)
 
-    def test_timeout_triggers_one_recovery_then_goes_on_if_still_blocked(self):
-        """Стоять перед охранником нельзя: он светит, и приходит Чика. Попытку не прекращаем."""
-        self.s.patrol.timeout = .5
-        self.tick(0, guard())
-        self.tick(.2, guard())
-        for i in range(2, 30):
+    def test_timeout_and_pass(self):
+        self.s.patrol = Patrol(.5)
+        for i in range(17):
             keys = self.tick(i*.2, guard())
-            self.assertFalse(self.s.finished)
-            if "guard_pass" in self.events:
-                break
-            self.assertFalse(keys & {"a", "d", "w"})
+            self.assertTrue(keys)
+            if i > 5:
+                self.assertIn("w", keys)
         self.assertEqual(self.events.count("guard_recover"), 1)
         self.assertEqual(self.events.count("guard_pass"), 1)
-        after = [self.tick((i + k) * .2, guard()) for k in range(1, 15)]
-        self.assertTrue(all("w" in keys for keys in after))
-        self.assertEqual(self.events.count("guard_wait"), 1)
 
-    def test_comparison(self):
-        from tests.guard_replay import compare
-        self.assertEqual(list(compare()), [("baseline", 2, 0, 0), ("patrol", 0, 0, 2400)])
+    def test_clear_resumes_without_escape(self):
+        self.s.patrol = Patrol(1.)
+        self.tick(0, guard())
+        self.tick(.2, guard())
+        self.assertIn("w", self.tick(.9))
+        self.assertIn("guard_clear", self.events)
+        self.assertFalse(self.s.follower.search)

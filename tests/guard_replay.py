@@ -1,5 +1,4 @@
 """python -m tests.guard_replay — одинаковые детекции патрулей на двух политиках."""
-from unittest.mock import patch
 
 from tests.encounters import Frame, enemy, replay
 from bot.patrol import Patrol
@@ -14,15 +13,14 @@ def compare():
         ([32, 32, 32, 32, None, None], set()),
     ]
     for policy in (None, Patrol):
-        exposed = unnecessary = wait_ms = 0
+        exposed = unnecessary = step_ms = 0
         for angles, crossing in cases:
             frames = [Frame(200*i, () if a is None else enemy("guard", a)) for i, a in enumerate(angles)]
-            with patch("play.Patrol", return_value=policy() if policy else None):
-                ticks = replay(frames)
+            ticks = replay(frames, policy() if policy else None)
             exposed += any("w" in ticks[i].keys for i in crossing)
-            unnecessary += not crossing and any("guard_wait" in t.events for t in ticks)
-            wait_ms += 200 * sum(not t.keys for t in ticks[:-1])
-        yield "patrol" if policy else "baseline", exposed, unnecessary, wait_ms
+            unnecessary += not crossing and any("guard_step" in t.events for t in ticks)
+            step_ms += 200 * sum("w" not in t.keys for t in ticks[:-1])
+        yield "patrol" if policy else "baseline", exposed, unnecessary, step_ms
 
 
 if __name__ == "__main__":
