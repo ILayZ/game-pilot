@@ -404,6 +404,7 @@ class Follower:
             start = initial_fix.node if initial_fix.node < len(route.nodes) - END_NODES else None
         self.route, self.press = route, press or {}
         self.smooth, self.turn_velocity = smooth, 0.0
+        self.smooth_suspended, self.turn_dt = False, 0.0
         self.success = success     # кадр -> видно ли, что нажатие сработало. None: игра этого не показывает
         self.check, self.failure = None, None     # (узел, до какого времени ждём ответа); почему дальше нельзя
         self.asked, self.shown, self.stale = None, 0, False     # чьего ответа ждём; надпись на прошлом кадре; была ещё до первого нажатия
@@ -509,10 +510,23 @@ class Follower:
             self.turn_velocity = 0.0
         return command
 
+    @property
+    def smooth_path(self):
+        return self.smooth and not self.smooth_suspended and not (self.recovery or self.relock)
+
+    def reconcile_turn(self, command, segments, ok):
+        """Replace an optimistically planned turn with successful actual input."""
+        sent = sum(turn for _, turn in segments)
+        self.heading += sent - command.turn
+        if self.turns and self.turns[-1] == (None, command.turn):
+            self.turns.pop()
+            self.turns.extend(segments)
+        self.turn_velocity = sent / self.turn_dt if command.smooth and ok and self.turn_dt > 0 else 0.0
+
     def _target_heading(self, index):
         nodes = self.route.nodes
         first = nodes[index]
-        if not self.smooth:
+        if not self.smooth_path:
             target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
             return first.heading if abs(target.heading - first.heading) > SHARP else target.heading
         headings = [first.heading]
@@ -527,7 +541,7 @@ class Follower:
 
     def _can_advance_stationary(self, node):
         nodes = self.route.nodes
-        if not self.smooth:
+        if not self.smooth_path:
             return abs(nodes[node + 1].heading - self.heading) < SHARP
         return (not nodes[node + 1].after and
                 abs(nodes[node].heading - self.heading) < 3 and
@@ -653,7 +667,7 @@ class Follower:
         if self._stuck(now):
             return Command(frozenset({self.dodge, "shift"}))
         error = self._target_heading(index) - self.heading
-        tolerance = 3 if self.smooth and not nodes[index].hold else SHARP
+        tolerance = 3 if self.smooth_path and not nodes[index].hold else SHARP
         aligned = abs(error) < tolerance
         short = self._short(fix, now)
         if short:
@@ -679,7 +693,8 @@ class Follower:
         if self.done:
             return Command()
         limit = TURN_SPEED * dt
-        turn = (self._smooth_turn(error, dt) if self.smooth else
+        self.turn_dt = dt
+        turn = (self._smooth_turn(error, dt) if self.smooth_path else
                 max(-limit, min(limit, error * (1 if abs(error) > 20 else min(1, GAIN * dt)))))
         self.heading += turn
         self.turns.append((None, turn))
@@ -693,7 +708,7 @@ class Follower:
             hold |= {"d" if self.drift > 0 else "a"}
         if "w" not in hold:
             self.past = []
-        return Command(hold, None, turn, smooth=self.smooth)
+        return Command(hold, None, turn, smooth=self.smooth_path)
 
     def flee(self, now, angle=0.0):
         """Прерываем поиск и нажатие. Первые шаги делаем от врага, видимого сейчас."""

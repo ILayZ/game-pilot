@@ -1,5 +1,7 @@
 """Окно игры: найти, снять кадр, отправить ввод. Проверки по образцу fnaf_live.py."""
 import ctypes
+import math
+import time
 from ctypes import wintypes
 
 import cv2
@@ -7,6 +9,7 @@ import numpy as np
 
 SCAN = {"w": 0x11, "a": 0x1E, "d": 0x20, "s": 0x1F, "1": 2, "2": 3, "e": 0x12, "shift": 0x2A, "tab": 0x0F, "enter": 0x1C}   # других клавиш бот не нажимает
 MAX_MOUSE = 200          # отсчётов в одном движении мыши
+MOUSE_INTERVAL, MOUSE_PARTS = .008, 5  # четыре паузы, до 32 мс внутри обычного такта
 
 
 class GameWindow:
@@ -123,25 +126,67 @@ class Hands:
     def __init__(self, backend, allowed, counts_per_degree):
         self.backend, self.allowed, self.scale = backend, allowed, counts_per_degree
         self.down, self.rest = set(), 0.0
+        self.last_segments = []  # (время успешной отправки, градусы)
 
-    def apply(self, command):
+    @property
+    def last_turn(self):
+        return sum(turn for _, turn in self.last_segments)
+
+    def apply(self, command, until=None):
         """False, если вводить уже нельзя: тогда всё отпущено."""
+        self.last_segments = []
         if not self.allowed():
             self.release()
             return False
         for name in self.down - command.hold:
             self._up(name)
         for name in command.hold - self.down:
+            if command.smooth and not self.allowed():
+                self.release()
+                return False
             self._down(name)
         if command.tap and command.tap not in self.down:
+            if command.smooth and not self.allowed():
+                self.release()
+                return False
             self._down(command.tap)     # отпустится на следующем шаге, примерно через 50 мс
         exact = command.turn * self.scale + self.rest
         left = round(exact)
         self.rest = exact - left        # доля отсчёта, довернём на следующем шаге
-        while left:                     # в темноте такт длится до 0,4 с: поворот нужен весь сразу, бот уже считает его сделанным
+        if command.smooth and left:
+            return self._smooth_move(left, until)
+        while left:                     # прежняя отправка для побега, кнопок, поиска и выключенного флага
             dx = max(-MAX_MOUSE, min(MAX_MOUSE, left))
-            self.backend.move(dx)
+            self._move(dx)
             left -= dx
+        return True
+
+    def _move(self, dx):
+        self.backend.move(dx)
+        self.last_segments.append((time.monotonic(), dx / self.scale))
+
+    def _smooth_move(self, total, until):
+        count = max(math.ceil(abs(total) / MAX_MOUSE), min(abs(total), MOUSE_PARTS))
+        started = time.monotonic()
+        available = max(0., min((count - 1) * MOUSE_INTERVAL,
+                                until - started if until is not None else (MOUSE_PARTS - 1) * MOUSE_INTERVAL))
+        interval = min(MOUSE_INTERVAL, available / max(1, count - 1))
+        sent = 0
+        for i in range(count):
+            if i:
+                pause = started + i * interval - time.monotonic()
+                if pause > 0:
+                    time.sleep(pause)
+            if not self.allowed():
+                self.release()  # no unsent whole counts remain queued
+                return False
+            part = round(total * (i + 1) / count) - sent
+            if part:
+                self._move(part)
+                sent += part
+        if not self.allowed():
+            self.release()
+            return False
         return True
 
     def _down(self, name):
