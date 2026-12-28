@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from bot.route import Follower, Node
+from bot.route import Fix, Follower, Node
 
 GRAY = np.full((36, 58), 80, np.uint8)
 
@@ -31,14 +31,14 @@ class ResumeTest(unittest.TestCase):
     def test_search_does_not_confirm_a_skipped_key(self):
         r = route()
         f = Follower(r)
-        r.locate.return_value = SimpleNamespace(node=25, error=0)
+        r.locate.return_value = Fix(25, 30, 0, 1)
         f.step(GRAY, 0)
         self.assertEqual(f.next_tap(), 35)
         self.assertEqual(f.history.skipped, {5})
         self.assertFalse(f.history.confirmed)
         self.assertFalse(f.history.held)
         f.search = 1
-        r.locate.return_value = SimpleNamespace(node=4, error=0)
+        r.locate.return_value = Fix(4, 30, 0, 1)
         f.step(GRAY, .1)
         self.assertEqual(f.next_tap(), 5)
 
@@ -74,7 +74,7 @@ class ResumeTest(unittest.TestCase):
         f._press(5, 0)
         f._finish_hold(.2)
         f.blind_tap, f.search = 5, 1
-        r.locate.return_value = SimpleNamespace(node=4, error=0)
+        r.locate.return_value = Fix(4, 30, 0, 1)
         f.step(GRAY, .3)
         r.locate.return_value = None
         self.assertIn("e", f.step(GRAY, .35).hold)

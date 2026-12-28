@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from bot.route import ENOUGH, Fix, Follower, Node
+from bot.route import RECOVERY_STRONG, Fix, Follower, Node
 
 GRAY = np.full((360, 576), 90, np.uint8)
 RUN = frozenset({"w", "shift"})
@@ -21,7 +21,7 @@ class BlockedTest(unittest.TestCase):
     def wake(self, f, lost_at, found, now):
         """Потеряли дорогу на lost_at, поиск нашёл нас на found. Возвращает клавиши следующего такта."""
         f.place, f.search, f.look_at, f.back, f.left = float(lost_at), 1, now, 0.0, 0.0
-        f.route.locate = lambda *_: Fix(found, ENOUGH, 0, 1)
+        f.route.locate = lambda *_: Fix(found, RECOVERY_STRONG, 0, 1)
         f.step(GRAY, now)
         self.assertEqual((f.search, f.place), (0, found))
         return f.step(GRAY, now + .05).hold if now < f.dodge_until else frozenset()
