@@ -656,7 +656,7 @@ class Session:
             if self.alarm and self.follower:
                 reflex = self.state.reflex
                 playing = bool(reflex and reflex.playing and at > self.alarm_nonplaying
-                               and not turning and not self.eyes.error)
+                               and not self.eyes.error)
                 self.alarm.observe(now, at, enemies, playing, self.follower.place)
                 if chosen and self.alarm.target is not None:
                     self._alarm_abort(self.follower, now, "visual_priority", visual=True)
