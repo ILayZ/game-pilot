@@ -49,6 +49,16 @@ class SearchTest(unittest.TestCase):
         self.assertFalse(self.f.search)
         self.assertEqual(self.f.search_events, [dict(node=283, points=24, scale=1.1, previous_place=273)])
 
+    def test_strong_match_goes_on_from_memory(self):
+        """Прогон 20261228_030708: узел 81 узнан по 99 точкам, дальше узнаваний нет. Стоять нельзя, надо идти."""
+        self.locate.return_value = Fix(283, 99, 0, 1)
+        self.f.step(self.a, 0)
+        self.locate.return_value = None
+        commands = [self.f.step(self.b, .2 * i) for i in range(1, 7)]
+        self.assertTrue(any("w" in c.hold for c in commands))
+        self.assertGreater(self.f.place, 283)
+        self.assertFalse(self.f.search)
+
     def test_pending_boundary(self):
         self.f.history.pending.add(278)
         self.locate.return_value = Fix(283, 40, 0, 1)

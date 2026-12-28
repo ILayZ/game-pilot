@@ -999,7 +999,9 @@ class Follower:
                 self.search_events.append(dict(node=fix.node, points=fix.points, scale=float(fix.scale),
                                                previous_place=self.place))
                 self.ordinary = None
-            if accepted:
+            # Сильному узнаванию при обычном поиске верим и без него: дальше бывает участок,
+            # где узнавать нечего, и стоять там хуже, чем идти по памяти.
+            if accepted and not (ordinary and fix.points >= RECOVERY_STRONG):
                 self.relock = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
                                              self.heading - heading, accepted)
             self.place, self.heading = float(fix.node), heading
