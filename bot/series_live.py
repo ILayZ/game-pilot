@@ -48,8 +48,9 @@ class JournalTail:
 
 
 class LiveBackend:
-    def __init__(self,root):
+    def __init__(self,root,route="routes/west_arcade"):
         self.root=Path(root)
+        self.route=route
         self.window=GameWindow(PROFILE.processes,PROFILE.title)
         self.eyes=ReflexObserver(PROFILE)
         self.stopped=False
@@ -223,7 +224,7 @@ class LiveBackend:
             return AttemptResult("f9",paused=True)
         journal=(folder/"play.jsonl").resolve()
         tail=JournalTail(journal)
-        args=["--game","fnaf","--offline","--route","routes/west_arcade","--control","--now",
+        args=["--game","fnaf","--offline","--route",self.route,"--control","--now",
               "--minutes",str(minutes),"--series-log",str(journal),*flags]
         rc,forced=self._run_child(folder,"play.py",args,minutes*60+150.,tail)
         try:

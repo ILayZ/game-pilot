@@ -3,7 +3,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import math
 from pathlib import Path
@@ -55,6 +55,7 @@ class Config:
     b: tuple
     pairs: int
     minutes: float
+    route: str = "routes/west_arcade"
 
     def __post_init__(self):
         if type(self.pairs) is not int or self.pairs < 1:
@@ -67,7 +68,7 @@ class Config:
 
     def as_json(self):
         return dict(version=1, a=list(self.a), b=list(self.b), pairs=self.pairs,
-                    minutes=self.minutes, route="routes/west_arcade")
+                    minutes=self.minutes, route=self.route)
 
     @property
     def order(self):
@@ -365,6 +366,13 @@ def classify(rows,rc,forced=None):
                          int(max(breakers)) if breakers else None,paused=True,breaker_ids=ids)
 
 
+def until(text, now):
+    """Ближайшие ЧЧ:ММ: серия, начатая вечером, может кончиться после полуночи."""
+    at=datetime.strptime(text,"%H:%M")
+    at=now.replace(hour=at.hour,minute=at.minute,second=0,microsecond=0)
+    return at if at>now else at+timedelta(days=1)
+
+
 def normalize_arms(argv):
     """Argparse normally treats quoted '--flag' as a new option."""
     result=[]
@@ -386,13 +394,16 @@ def main():
     parser.add_argument("--b",default="--alarm-hide")
     parser.add_argument("--pairs",type=int,default=10)
     parser.add_argument("--minutes",type=float,default=8.)
+    parser.add_argument("--route",default="routes/west_arcade",help="записанный маршрут")
     parser.add_argument("--folder",type=Path,help="существующая/новая папка внутри runs/")
-    parser.add_argument("--until",help="не начинать попытки после ЧЧ:ММ (сегодня)")
+    parser.add_argument("--until",help="не начинать попытки после ближайших ЧЧ:ММ")
     parser.add_argument("--reset-retries",action="store_true",help="после ручной проверки разрешить ещё до трёх срывов")
     args=parser.parse_args(normalize_arms(sys.argv[1:]))
     try:
-        config=Config(arm_flags(args.a),arm_flags(args.b),args.pairs,args.minutes)
-        cutoff=datetime.strptime(args.until,"%H:%M").time() if args.until else None
+        config=Config(arm_flags(args.a),arm_flags(args.b),args.pairs,args.minutes,args.route)
+        cutoff=until(args.until,datetime.now()) if args.until else None
+        if not (ROOT/args.route/"route.json").is_file():
+            raise ValueError(f"Нет записанного маршрута: {args.route}")
         folder=(args.folder or ROOT/"runs"/time.strftime("series_%Y%m%d_%H%M%S")).resolve()
         if folder==ROOT/"runs" or not folder.is_relative_to((ROOT/"runs").resolve()):
             raise ValueError("--folder должна быть отдельной папкой внутри runs/")
@@ -401,8 +412,8 @@ def main():
     from bot.series_live import LiveBackend
     print("Серия:",folder,"F9 — остановка; runs/stop — между попытками.",flush=True)
     try:
-        result=run(folder,config,LiveBackend(ROOT),between_stop=lambda:(ROOT/"runs"/"stop").exists(),
-                   time_over=lambda: cutoff is not None and datetime.now().time()>=cutoff,
+        result=run(folder,config,LiveBackend(ROOT,args.route),between_stop=lambda:(ROOT/"runs"/"stop").exists(),
+                   time_over=lambda: cutoff is not None and datetime.now()>=cutoff,
                    reset_retries=args.reset_retries)
     except (ValueError,RuntimeError) as exc:
         raise SystemExit(str(exc))

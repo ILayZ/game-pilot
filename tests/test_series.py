@@ -112,6 +112,18 @@ class SeriesTest(unittest.TestCase):
             self.assertEqual(result["summary"]["A"]["n"],1)
 
 
+class OptionsTest(unittest.TestCase):
+    def test_route_is_part_of_the_series_and_reaches_the_bot(self):
+        config = series.Config((), (), 1, 1., "routes/b2")
+        self.assertEqual(config.as_json()["route"], "routes/b2")
+        self.assertEqual(series.Config((), (), 1, 1.).as_json()["route"], "routes/west_arcade")
+
+    def test_until_already_passed_today_means_tomorrow(self):
+        now = series.datetime(2026, 12, 28, 23, 50)
+        self.assertEqual(series.until("00:30", now), series.datetime(2026, 12, 29, 0, 30))
+        self.assertEqual(series.until("23:55", now), series.datetime(2026, 12, 28, 23, 55))
+
+
 class JournalTest(unittest.TestCase):
     def test_stillness_requires_90_continuous_non_exempt_seconds(self):
         image=np.random.default_rng(42).integers(0,255,(200,320,3),dtype=np.uint8)
@@ -176,6 +188,7 @@ class LiveAdapterTest(unittest.TestCase):
         from unittest.mock import Mock
         backend=LiveBackend.__new__(LiveBackend)
         backend.root=series.ROOT
+        backend.route="routes/test"
         backend.stopped=False
         backend.needs_release=False
         backend.window=Mock()

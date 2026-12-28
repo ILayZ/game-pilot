@@ -25,7 +25,8 @@ from bot.motor import Command, Motor
 from bot.policy import Do, decide
 from bot.profile import load, names
 from bot import scan
-from bot.reflex import ReflexObserver
+from bot.reflex import ReflexObserver, playing, watch_open
+from bot.shelter_watch import ShelterWatch
 from bot.enemies import CHASE_SURE, Detector, Watcher
 from bot.hiding import (RouteHiding, ShelterMemory, GuardAlarm, THREAT_MEMORY,
                         MEMORY_NEAR, SHELTER_LOOK, SHELTER_TURN)
@@ -92,7 +93,7 @@ class MotionStats:
 
 class Session:
     """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False, smooth=False, motion_stats=None):
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False, shelter_cameras=False, smooth=False, motion_stats=None):
         self.profile, self.skills = profile, frozenset(profile.taps)
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
@@ -136,6 +137,9 @@ class Session:
         self.hiding = (RouteHiding(profile.taps[Do.HIDE], profile.taps[Do.LEAVE_HIDING], profile.press, self.log)
                        if offline and profile.hide_template and profile.exit_template
                        and Do.HIDE in profile.taps and Do.LEAVE_HIDING in profile.taps else None)
+        self.shelter_watch = (ShelterWatch(profile.watch_camera_tab, profile.shelter_cameras, self.log)
+                              if shelter_cameras and self.hiding else None)
+        self.watch_unverified = False
         self.hide_threat_at = float("-inf")
         self.left_shelter = False
         self.hide_nodes = set()
@@ -144,7 +148,12 @@ class Session:
         self.cadence = Cadence(EYES_HZ)
         self.profile_loop = self.accepted = self.frame_at = None
         if self.route:
-            self._join_route(window.grab(), history)
+            image = window.grab()
+            if self.shelter_watch and watch_open(image, profile.menu_bar):
+                self.watch_unverified = True
+                self.finished = "часы открыты до подтвержденного входа"
+            else:
+                self._join_route(image, history)
         self.audio = None
         self.audio_started_at = None
         self.alert = DangerAlert(self.log) if audio_alert and self.hiding else None
@@ -169,7 +178,7 @@ class Session:
             if reason:
                 self.recorder.event(kind, details=data)
                 self.recorder.trigger(reason)
-            elif kind.startswith(("hide_", "alert_", "alarm_")) or kind in ("recovery_candidate", "route_recovered", "search_match"):
+            elif kind.startswith(("hide_", "alert_", "alarm_", "watch_")) or kind in ("recovery_candidate", "route_recovered", "search_match"):
                 self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
@@ -244,6 +253,7 @@ class Session:
     def close(self):
         """Сначала отпускаем клавиши, даже если детектор ещё обрабатывает кадр."""
         try:
+            self._abandon_watch("session_stopped")
             self.hands.release()
         finally:
             try:
@@ -510,7 +520,8 @@ class Session:
         threat = None
         if self.eyes and not self.eyes.error:
             at, enemies = self.eyes.seen
-            if 0 <= now - at < .6:
+            after_watch = self.shelter_watch.closed_at if self.shelter_watch else None
+            if 0 <= now - at < .6 and (after_watch is None or at > after_watch):
                 threat = any(e.name in self.profile.enemies and e.sure >= CHASE_SURE for e in enemies)
                 if threat:
                     self.hide_threat_at = at
@@ -548,10 +559,13 @@ class Session:
                         self.alert.action(now, "confirm_hide_prompt", known_shelter=known)
                     else:
                         self.alert.action(now, "follow_route", known_shelter=known)
+        alarm_until = ((self.alarm.until or 0.) if self.alarm and
+                       (self.alarm.hiding or alarm_eligible) else 0.)
+        if self.shelter_watch and h.hidden_at == self.shelter_watch.last_entry:
+            alarm_until = max(alarm_until, self.shelter_watch.danger_until)
         command = h.step(now, f.place, reflex, eligible or audio_eligible or alarm_eligible,
                          threat, recent or audio_eligible or alarm_eligible,
-                         alarm_until=(self.alarm.until or 0.) if self.alarm and
-                         (self.alarm.hiding or alarm_eligible) else 0.)
+                         alarm_until=alarm_until)
         if command is None and alarm_command is not None:
             command = alarm_command
         if command is None and self.shelters and not h.active and not h.blocked and not (self.alarm and self.alarm.reverse):
@@ -692,6 +706,9 @@ class Session:
                 self.patrol.capture(image, captured)
             self.eyes.show(image, captured)
         at, enemies = self.eyes.seen
+        if (self.shelter_watch and self.shelter_watch.closed_at is not None
+                and at <= self.shelter_watch.closed_at):
+            return  # do not consume a result from before Fazwatch closed
         if self.frame_at is not None:
             now = time.monotonic()
         chosen = None
@@ -800,8 +817,77 @@ class Session:
             self.state = self.state.see(View(now, Scene.PLAY))   # путь выбран: прямо
         return self._dispatch(command)
 
+    def _abandon_watch(self, reason):
+        watch = self.shelter_watch
+        if watch and watch.active:
+            self.watch_unverified = True
+            watch.abandon(time.monotonic(), reason)
+
+    def _watch_tick(self, image, now):
+        """Own all watch frames before any route, mission or chase observation."""
+        watch = self.shelter_watch
+        if not watch:
+            return None
+        open_seen = watch_open(image, self.profile.menu_bar)
+        if self.observer.over(image):
+            self._abandon_watch("game_over")
+            return None  # normal route-end logging handles it without input
+        if self.observer.paused(image) and watch.active:
+            self._abandon_watch("paused")
+            self.hands.release()
+            self.finished = "игра на паузе во время просмотра камер"
+            return False
+        h, f = self.hiding, self.follower
+        if not f or h.phase != "hidden":
+            if open_seen or watch.active:
+                self._abandon_watch("outside_confirmed_shelter")
+                self.hands.release()
+                self.finished = "часы вне подтвержденного укрытия"
+                return False
+            return None
+        if open_seen and not watch.active and watch.last_entry == h.hidden_at:
+            self.watch_unverified = True
+            self.log("watch_failed", time=now, reason="unexpected_reopened_watch")
+            self.hands.release()
+            self.finished = "часы открылись после окончания проверки"
+            return False
+        playable = playing(image, self.profile.menu_bar) and not self.observer.paused(image)
+        inside = playable and self.observer._found(image, self.observer.exit_template, self.observer.exit_area)
+        result = watch.step(now, h.hidden_at, image, open_seen=open_seen,
+                            playable=playable, inside=inside)
+        if result is None:
+            return None
+        self.walking = False
+        f.at = now
+        h.clear_since = h.clear_last = h.gone_since = h.gone_last = None
+        # The next fresh local detector observations must earn the normal
+        # 1-second clear interval from scratch.
+        if self.alarm:
+            self.alarm_nonplaying = now
+            self.alarm.first = None
+        if result.terminal:
+            self.watch_unverified = True
+            self.hands.release()
+            self.finished = result.terminal
+            return False
+        if not self._dispatch(result.command):
+            self._abandon_watch("input_not_allowed")
+            self.finished = "ввод в часы прерван"
+            return False
+        if result.point is not None and not self.hands.click_at(result.point):
+            if not self.hands.allowed():
+                self._abandon_watch("input_not_allowed")
+                self.finished = "ввод в часы прерван"
+                return False
+            watch.click_failed(now)
+        return True
+
     def step(self) -> bool:
+        if self.watch_unverified:
+            self.hands.release()
+            return False
         if not self.window.focused():      # до снимка: иначе в кадр попадёт чужое окно
+            self._abandon_watch("focus_lost")
             self.hands.release()
             return False
         now = time.monotonic()
@@ -815,10 +901,15 @@ class Session:
             self.profile_loop.size = list(image.shape[1::-1])
             self.profile_loop.add("capture", self.captured - now)
         if not self.window.focused():
+            self._abandon_watch("focus_lost")
             self.hands.release()
             return False
         if self.recorder:
             self.recorder.capture(image)
+        if self.shelter_watch:
+            handled = self._watch_tick(image, now)
+            if handled is not None:
+                return handled
         self._audio_events()
         if self.mission:
             self.mission.advance()
@@ -923,6 +1014,7 @@ def main():
     a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
     a.add_argument("--smooth", action="store_true", help="плавный поворот по маршруту, только обычный ход")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
+    a.add_argument("--shelter-cameras", action="store_true", help="FNAF offline: смотреть камеры из укрытия")
     a.add_argument("--guard-avoid", action="store_true", help="уходить в сторону от патруля FNAF")
     a.add_argument("--guard-timeout", type=float, default=.6, help="максимум секунд на шаг в сторону")
     a.add_argument("--eyes-hz", type=int, choices=(5, 10, 15), default=EYES_HZ)
@@ -959,6 +1051,8 @@ def main():
         a.error("--alarm-hide требует --game fnaf --offline --route")
     if a.audio_alert and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
         a.error("--audio-alert требует --game fnaf --offline --route")
+    if a.shelter_cameras and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
+        a.error("--shelter-cameras требует --game fnaf --offline --route")
     if a.guard_avoid and a.game != "fnaf":
         a.error("--guard-avoid доступен только для fnaf")
     if a.audio_cue and a.game != "fnaf":
@@ -1009,7 +1103,7 @@ def main():
     if recorder:
         backend = RecordedInput(backend, recorder, a.control)
     hands = Hands(backend,
-                  lambda: window.focused() and time.monotonic() < deadline and (not a.smooth or not stopped()) and not cancelled(a.series_stop_file), scale)
+                  lambda: window.focused() and time.monotonic() < deadline and (not (a.smooth or a.shelter_cameras) or not stopped()) and not cancelled(a.series_stop_file), scale)
     print("УПРАВЛЕНИЕ: ввод будет отправляться" if a.control else "НАБЛЮДЕНИЕ: ввода нет")
     print("Перейдите в окно игры. F8: старт и пауза, F9: выход.")
     pressed(0x77), pressed(0x78)     # сбросить старые нажатия
@@ -1023,7 +1117,7 @@ def main():
     def new_session(history=None):
         motion.reset_tick()
         current = Session(profile, window, hands, log, a.objective, None if a.series_log else writer, guide, route, a.offline, history, recorder,
-                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide, smooth=a.smooth, motion_stats=motion)
+                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide, shelter_cameras=a.shelter_cameras, smooth=a.smooth, motion_stats=motion)
         current.series_mode = bool(a.series_log)
         current.cadence = Cadence(a.eyes_hz)
         if a.guard_avoid:
@@ -1133,7 +1227,13 @@ def main():
                         image = window.grab()
                         series_paused = bool(eyes.paused(image) or eyes.over(image))
             elif a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
-                if not profile.pause_template or not eyes.paused(window.grab()):
+                if a.shelter_cameras:
+                    image = window.grab()
+                    if watch_open(image, profile.menu_bar) or session and session.watch_unverified:
+                        print("Закройте часы и поставьте игру на паузу вручную: автоматический ввод остановлен.")
+                    elif not profile.pause_template or not eyes.paused(image):
+                        drive.run("esc:0.08")
+                elif not profile.pause_template or not eyes.paused(window.grab()):
                     drive.run("esc:0.08")
         finally:
             log("motion_summary", smooth=a.smooth, **motion.report())

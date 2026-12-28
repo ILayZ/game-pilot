@@ -12,6 +12,14 @@ MAX_MOUSE = 200          # отсчётов в одном движении мы�
 MOUSE_INTERVAL, MOUSE_PARTS = .008, 5  # четыре паузы, до 32 мс внутри обычного такта
 
 
+def valid_point(point):
+    try:
+        x,y = point
+        return all(type(v) in (float,int) and math.isfinite(v) and 0 <= v < 1 for v in (x,y))
+    except (TypeError, ValueError):
+        return False
+
+
 class GameWindow:
     def __init__(self, processes, title, required_argument=None):
         import psutil
@@ -109,6 +117,33 @@ class WindowsInput:
     def key(self, name, pressed):
         self._send(1, key=_Key(0, SCAN[name], 0x0008 | (0 if pressed else 0x0002), 0, 0))
 
+    def click_at(self, point, allowed):
+        """Absolute client-area click; reject a lost focus or displaced cursor."""
+        if not self.window or not valid_point(point) or not allowed():
+            return False
+        window, gui = self.window, self.window.gui
+        _, _, width, height = gui.GetClientRect(window.hwnd)
+        if width < 320 or height < 200:
+            return False
+        left, top = gui.ClientToScreen(window.hwnd, (0,0))
+        target = (left + int(point[0] * width), top + int(point[1] * height))
+        if not allowed() or not ctypes.windll.user32.SetCursorPos(*target):
+            return False
+        actual = gui.GetCursorPos()
+        if (not allowed() or max(abs(a-b) for a,b in zip(actual,target)) > 2
+                or not (left <= actual[0] < left + width and top <= actual[1] < top + height)):
+            return False
+        under = gui.WindowFromPoint(actual)
+        if under != window.hwnd and not ctypes.windll.user32.IsChild(window.hwnd, under):
+            return False
+        if not allowed():
+            return False
+        try:
+            self._send(0, mouse=_Mouse(0,0,0,0x0002,0,0))
+        finally:
+            self._send(0, mouse=_Mouse(0,0,0,0x0004,0,0))
+        return True
+
     def move(self, dx):
         if self.window:
             self.window.keep_cursor()
@@ -119,6 +154,7 @@ class NoInput:
     """Режим наблюдения: в систему ничего не уходит."""
     def key(self, name, pressed): pass
     def move(self, dx): pass
+    def click_at(self, point, allowed): return valid_point(point) and allowed()
 
 
 class Hands:
@@ -161,6 +197,13 @@ class Hands:
             self._move(dx)
             left -= dx
         return True
+
+    def click_at(self, point):
+        if not valid_point(point) or not self.allowed():
+            self.release()
+            return False
+        self.release()  # no movement keys or held Tab while selecting a camera
+        return self.allowed() and self.backend.click_at(point, self.allowed)
 
     def _move(self, dx):
         self.backend.move(dx)
