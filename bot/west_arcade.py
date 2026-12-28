@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 BREAKERS = {"breaker_1", "breaker_2", "breaker_3"}
+MAX_WAIT = 60.      # дольше стоять после рубильника незачем
 
 
 @dataclass
@@ -17,8 +18,9 @@ class Resume:
 
 
 class Mission:
-    def __init__(self, nodes, template=None):
+    def __init__(self, nodes, template=None, waits=None):
         self.nodes = nodes
+        self.waits = waits or {}        # узел -> сколько секунд переждать после ответа игры
         self.template = template
         self.attempt = uuid.uuid4().hex
         self.frame = 0
@@ -43,6 +45,13 @@ class Mission:
                     or route.nodes[i].tap != "e"):
                 raise ValueError(f"Проверьте привязку West Arcade: {key} {name}")
             nodes[i] = name
+        waits, raw = {}, data.get("waits", {})
+        if not isinstance(raw, dict):
+            raise ValueError("waits: нужны пары узел и секунды")
+        for key, seconds in raw.items():
+            if (int(key) not in nodes or type(seconds) not in (int, float) or not 0 < seconds <= MAX_WAIT):
+                raise ValueError(f"Проверьте ожидание West Arcade: {key} {seconds}")
+            waits[int(key)] = float(seconds)
         template = None
         if "completion" in data:
             file = (path.parent / data["completion"]).resolve()
@@ -52,7 +61,7 @@ class Mission:
             if (template is None or template.shape[0] > 360 or template.shape[1] > 576
                     or min(template.shape) < 12 or template.std() < 8):
                 raise ValueError("Некорректный шаблон завершения")
-        return cls(nodes, template)
+        return cls(nodes, template, waits)
 
     def advance(self):
         self.frame += 1

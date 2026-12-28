@@ -123,6 +123,71 @@ class MissionTest(unittest.TestCase):
         self.assertTrue(mission.ended)
         self.assertIn("hide_failed", [k for k, d in fixture.events])
 
+    def waiting(self, seconds=25.):
+        s = session_for(None)
+        self.addCleanup(s.close)
+        s.eyes = None
+        s.mission = Mission({1: "breaker_1"}, waits={1: seconds})
+        self.events = []
+        s._log = lambda kind, **kw: self.events.append((kind, kw))
+        f = s.follower
+        f.history.confirmed.add(1)
+        f.place = 1.
+        s._log_confirmed(f, set(), 100.)
+        return s, f
+
+    def tick(self, s, f, now):
+        """Правда, если бот шагнул по маршруту, а не стоял."""
+        with patch.object(f, "step", return_value=play.Command(frozenset({"w"}))) as step:
+            s._follow(s.window.grab(), now)
+        return step.called
+
+    def test_wait_after_breaker_stands_then_walks(self):
+        s, f = self.waiting()
+        self.assertFalse(self.tick(s, f, 100.1))
+        self.assertFalse(s.hands.down)
+        self.assertFalse(self.tick(s, f, 124.9))
+        self.assertTrue(self.tick(s, f, 125.1))
+        self.assertTrue(self.tick(s, f, 125.2))
+        self.assertEqual([d["reason"] for k, d in self.events if k == "wait_end"], ["time"])
+
+    def test_wait_survives_search(self):
+        """Прогон 20261228_052033: в миг ответа шёл поиск дороги, ожидание пропало, поймали."""
+        s, f = self.waiting()
+        f.search = 1
+        self.assertTrue(self.tick(s, f, 100.1))
+        f.search = 0
+        self.assertFalse(self.tick(s, f, 101.))
+        self.assertTrue(self.tick(s, f, 125.1))
+
+    def test_escape_cancels_wait(self):
+        s, f = self.waiting()
+        f.fleeing = True
+        self.assertTrue(self.tick(s, f, 101.))
+        f.fleeing = False
+        self.assertTrue(self.tick(s, f, 102.))
+        self.assertEqual([d["reason"] for k, d in self.events if k == "wait_end"], ["danger"])
+
+    def test_other_nodes_and_old_metadata_do_not_wait(self):
+        s, f = self.waiting()
+        s.rest = None
+        f.history.confirmed.add(2)
+        s._log_confirmed(f, {1}, 100.)
+        self.assertTrue(self.tick(s, f, 100.1))
+        self.assertEqual(Mission({1: "breaker_1"}).waits, {})
+
+    def test_bad_wait_is_rejected(self):
+        route = session_for(None).route
+        route.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        route.nodes[1].tap = "e"
+        def load(waits):
+            (route.folder / "west_arcade.json").write_text(json.dumps({"nodes": {"1": "breaker_1"}, "waits": waits}))
+            return Mission.load(route)
+        self.assertEqual(load({"1": 25}).waits, {1: 25.})
+        for bad in ({"2": 25}, {"1": 0}, {"1": 61}, {"1": "x"}, {"1": True}, {"1": float("nan")}, [1]):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                load(bad)
+
     def test_route_end_is_not_mission_completion(self):
         s = session_for(None)
         self.addCleanup(s.close)

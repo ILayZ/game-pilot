@@ -45,6 +45,7 @@ SAME_SCAN = 2        # столько раз подряд картинка не 
 SAME_STOP = 8        # и столько: заканчиваем запуск
 LOST_VIEWS = 12      # столько ответов «не игра» подряд: заканчиваем запуск
 SLIDE = 0.7          # с: упёрлись: сначала шаг вбок, он ничего не стоит
+REST_REACH = 15      # узлов: ушли от рубильника дальше, ожидание уже ни к чему
 SLIDE_EVERY = 7.0    # с: если опять упёрлись раньше, осматриваемся
 LOOK_EVERY = 4.0     # с: бесплатный лимит 15 запросов в минуту
 
@@ -91,6 +92,7 @@ class Session:
             self.graph.log = self.log
         self.route, self.offline = (None if self.graph else route), offline      # offline: Gemini не спрашиваем совсем
         self.mission_key = None
+        self.rest = None                # (узел, до какого времени переждать после рубильника)
         self.mission = Mission.load(self.route) if profile.name == "fnaf" and self.route else None
         if isinstance(history, Resume):
             if self.mission and not history.mission.ended and history.history.route is route:
@@ -236,6 +238,21 @@ class Session:
                                  success=self.observer.done if self.profile.done_template else None)
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
 
+    def _waits(self, f, now):
+        """Рубильник ответил: переждать на месте. Поиск дороги не отменяет ожидание, побег отменяет."""
+        if not self.rest:
+            return False
+        node, until = self.rest
+        reason = "danger" if f.fleeing else "time" if now >= until else "passed" if f.place > node + REST_REACH else None
+        if reason:
+            self.rest = None
+            self.log("wait_end", node=node, place=round(f.place, 1), reason=reason)
+            return False
+        if f.search or f.recovery or f.relock:
+            return False
+        f.pause_walk(now)
+        return True
+
     def _yield_to_patrol(self, f, now):
         if not self.patrol or f.key_node is not None or f.check or f.asked is not None:
             return False
@@ -326,12 +343,15 @@ class Session:
                 self.walking = False
                 self._log_recovery_candidates(f)
                 f.listen(small(image))
-                self._log_confirmed(f, known)
+                self._log_confirmed(f, known, now)
                 if self.hiding.failure:
                     self.hands.release()
                     self.finished = self.hiding.failure
                     return False
                 return self._dispatch(command)
+        if self._waits(f, now):
+            self.walking = False
+            return self._dispatch(Command())
         if self._yield_to_patrol(f, now):
             self.walking = False
             if self.finished:
@@ -356,7 +376,7 @@ class Session:
         if recovery and f.recovery is None:
             self.log("route_recovered", node=f.fix.node, points=f.fix.points,
                      low=round(recovery.low, 1), high=round(recovery.high, 1))
-        self._log_confirmed(f, known)
+        self._log_confirmed(f, known, now)
         if self.recorder:
             self.recorder.event("route", place=f.place, heading=f.heading, search=f.search, fleeing=f.fleeing,
                                 fix=None if not f.fix else dict(node=f.fix.node, points=f.fix.points,
@@ -405,12 +425,15 @@ class Session:
             self.log("recovery_candidate", **event)
         f.recovery_events.clear()
 
-    def _log_confirmed(self, f, known):
+    def _log_confirmed(self, f, known, now):
         # Both ordinary route ticks and hiding ticks may confirm a previously
         # pending route press. Shelter E never changes f.key_node.
         for node in sorted(f.history.confirmed - known):
             if self.mission:
                 self._mission_event(self.mission.confirm(node))
+                if node in self.mission.waits:
+                    self.rest = node, now + self.mission.waits[node]
+                    self.log("wait_start", node=node, seconds=self.mission.waits[node])
             self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0),
                      **({"edge": self.graph.active.id} if self.graph and self.graph.active else {}))
         if self.mission:
