@@ -98,6 +98,21 @@ class GraphFormatTest(unittest.TestCase):
         with self.assertRaisesRegex(GraphError, "frame"):
             self.load()
 
+    def test_escape_must_lead_back_to_the_finish(self):
+        d = copy.deepcopy(self.data)
+        d["edges"] = [e for e in d["edges"] if e["id"] != "return"]
+        with self.assertRaisesRegex(GraphError, "escape.*no way back"):
+            self.load(d)
+
+    def test_escape_after_a_goal_must_keep_the_goal_and_finish(self):
+        """From the shelter back to the start is not enough: the breaker there is already pressed."""
+        d = copy.deepcopy(self.data)
+        next(e for e in d["edges"] if e["id"] == "escape")["source"] = "b"
+        with self.assertRaisesRegex(GraphError, "escape.*no way back"):
+            self.load(d)
+        next(e for e in d["edges"] if e["id"] == "return")["target"] = "b"
+        self.load(d)
+
     def test_escape_cannot_confirm_goal(self):
         d = copy.deepcopy(self.data)
         d["edges"][0]["mode"] = "escape"

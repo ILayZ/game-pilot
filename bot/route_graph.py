@@ -223,15 +223,12 @@ class RouteGraph:
         graph._validate_reachability()
         return graph
 
-    def _validate_reachability(self):
-        # Ordered confirmed-goal prefix; polynomial state space. A path exists
-        # only if all required interactions can be performed in sequence.
-        seen, queue = {(self.start, 0)}, deque([(self.start, 0)])
+    def _travel(self, start, done):
+        """States (anchor, confirmed goals) reachable by travel. Goals go in order; the finish ends a path."""
+        seen, queue = {(start, done)}, deque([(start, done)])
         while queue:
             anchor, n = queue.popleft()
             if anchor == self.finish:
-                if n == len(self.required_goals):
-                    return
                 continue
             for edge in self.edges.values():
                 if edge.source != anchor or edge.mode != "travel" or not set(edge.requires) <= set(self.required_goals[:n]):
@@ -244,7 +241,21 @@ class RouteGraph:
                 if (state := (edge.target, m)) not in seen:
                     seen.add(state)
                     queue.append(state)
-        _fail("required_goals", "unreachable ordered goals or finish using travel segments")
+        return seen
+
+    def _validate_reachability(self):
+        end = (self.finish, len(self.required_goals))
+        states = self._travel(self.start, 0)
+        if end not in states:
+            _fail("required_goals", "unreachable ordered goals or finish using travel segments")
+        # A shelter without a taught way out is a trap, whenever the bot may run there.
+        for edge in self.edges.values():
+            if edge.mode != "escape":
+                continue
+            for anchor, n in sorted(states):
+                if (anchor == edge.source and set(edge.requires) <= set(self.required_goals[:n])
+                        and end not in self._travel(edge.target, n)):
+                    _fail(edge.id, f"escape has no way back to the finish with {n} confirmed goals")
 
     def segment(self, edge_id, matcher):
         from .route import Route
