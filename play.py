@@ -27,12 +27,13 @@ from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver
 from bot.enemies import CHASE_SURE, Detector, Watcher
-from bot.hiding import RouteHiding, ShelterMemory, THREAT_MEMORY
+from bot.hiding import (RouteHiding, ShelterMemory, GuardAlarm, THREAT_MEMORY,
+                        MEMORY_NEAR, SHELTER_LOOK, SHELTER_TURN)
 from bot.tracking import Tracker
 from bot.patrol import Patrol
 from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
-from bot.route import Follower, Matcher, Route, small
+from bot.route import Follower, Matcher, Route, TURN_SPEED, small
 from bot.route_graph import GRAPH_FILE, GraphError, RouteGraph
 from bot.graph_playback import GraphRoutes, GraphRun
 from bot.west_arcade import Mission, Resume
@@ -61,7 +62,7 @@ EYES_HZ = 5     # Гц по умолчанию до замеров на ноут
 
 class Session:
     """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False):
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False):
         self.profile, self.skills = profile, frozenset(profile.taps)
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
@@ -115,6 +116,8 @@ class Session:
         self.audio = None
         self.audio_started_at = None
         self.alert = DangerAlert(self.log) if audio_alert and self.hiding else None
+        self.alarm = GuardAlarm(self.log) if alarm_hide and self.hiding else None
+        self.alarm_nonplaying = float("-inf")
         self.slide_at, self.slide_key = float("-inf"), "d"
         if route and profile.enemies_model and Path(profile.enemies_model).exists():      # сети нет: идём без зрения
             self.eyes = Watcher(Detector(profile.enemies_model, profile.enemies, profile.fov))
@@ -134,7 +137,7 @@ class Session:
             if reason:
                 self.recorder.event(kind, details=data)
                 self.recorder.trigger(reason)
-            elif kind.startswith(("hide_", "alert_")) or kind in ("recovery_candidate", "route_recovered", "search_match"):
+            elif kind.startswith(("hide_", "alert_", "alarm_")) or kind in ("recovery_candidate", "route_recovered", "search_match"):
                 self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
@@ -200,6 +203,8 @@ class Session:
                     self.profile_loop.finish()
                 if self.alert:
                     self.alert.end(time.monotonic(), "pause")
+                if self.alarm:
+                    self.alarm.end(time.monotonic(), "pause")
                 self.audio_started_at = None
                 if self.audio:
                     if not self.audio.close():
@@ -295,6 +300,8 @@ class Session:
 
     def _graph_end(self, image, now):
         g, f = self.graph, self.follower
+        if self.alarm and self.alarm.target is not None:
+            self.alarm.skip(now, f, "edge_ended")
         self.hands.release()
         self.walking = False
         if f.failure:
@@ -321,6 +328,8 @@ class Session:
         f = self.follower
         if self.offline and self.observer.over(image):
             self.hands.release()
+            if self.alarm:
+                self.alarm.end(now, "game_over")
             if self.hiding and self.hiding.active:
                 self.log("hide_failed", time=now, node=round(f.place, 1), reason="game_over",
                          phase=self.hiding.phase)
@@ -333,6 +342,9 @@ class Session:
             return False
         if self.graph and (f.done or f.lost or f.failure or self.graph.expired(now)):
             return self._graph_end(image, now)
+        if self.alarm and (not self.state.reflex or not self.state.reflex.playing):
+            self.alarm_nonplaying = now
+            self.alarm.first = None
         self._watch_enemies(image, now)
         known = set(f.history.confirmed)
         if self.hiding and not f.failure:
@@ -460,6 +472,12 @@ class Session:
         recent = chased or now - self.hide_threat_at <= THREAT_MEMORY
         eligible = chased or bool(f.search) and recent
         before = h.phase
+        alarm_reverse = bool(self.alarm and self.alarm.reverse)
+        alarm_eligible, alarm_command = self._alarm_route(f, now, reflex, threat)
+        # The reverse approach borrows GP-18 locomotion, not its visual
+        # threat eligibility. A real accepted chase takes ownership.
+        if (alarm_reverse or self.alarm and self.alarm.reverse) and not h.active:
+            eligible = False
         # The existing visual escape and shelter logic has priority. Sound
         # can only offer a hide at the live prompt; no direction or search.
         audio_eligible = False
@@ -479,14 +497,22 @@ class Session:
                         self.alert.action(now, "confirm_hide_prompt", known_shelter=known)
                     else:
                         self.alert.action(now, "follow_route", known_shelter=known)
-        command = h.step(now, f.place, reflex, eligible or audio_eligible,
-                         threat, recent or audio_eligible)
-        if command is None and self.shelters and not h.active and not h.blocked:
+        command = h.step(now, f.place, reflex, eligible or audio_eligible or alarm_eligible,
+                         threat, recent or audio_eligible or alarm_eligible,
+                         alarm_until=(self.alarm.until or 0.) if self.alarm and
+                         (self.alarm.hiding or alarm_eligible) else 0.)
+        if command is None and alarm_command is not None:
+            command = alarm_command
+        if command is None and self.shelters and not h.active and not h.blocked and not (self.alarm and self.alarm.reverse):
             command = self.shelters.seek(f, now, reflex, threat)
         if command is None:
             return None
         # Never route a shelter E press through InteractionHistory.
         if before == "idle" and h.active:
+            if self.alarm and alarm_eligible:
+                self.alarm.hiding = True
+                self.alarm.target = None
+                self.alarm.reverse = False
             if self.alert and self.alert.active and not self.alert.spent:
                 self.alert.spend(now, "hide_attempt" if audio_eligible and h.phase == "enter_hold"
                                  else "visual_hide")
@@ -497,9 +523,102 @@ class Session:
         if before in ("leave_wait", "hidden") and h.phase == "idle" and not h.failure:
             f.recover_after_hide(now)
             self.left_shelter, self.hide_threat_at = True, float("-inf")
+            if self.alarm and self.alarm.hiding:
+                self.alarm.end(now, "left_shelter")
         elif before == "enter_wait" and h.phase == "idle" and not h.failure:
             f.resume_failed_hide(now)
+            if self.alarm and self.alarm.hiding:
+                if f.fleeing:
+                    f.recover_after_hide(now)
+                    self.left_shelter = True
+                    self.hide_threat_at = float("-inf")
+                self.alarm.end(now, "entry_not_confirmed")
         return command
+
+    def _alarm_abort(self, f, now, reason, visual=False):
+        a = self.alarm
+        if a.reverse:
+            if self.shelters:
+                self.shelters.cancel()
+            if visual:
+                # The actual chaser can start a fresh escape immediately.
+                f.flee_until = 0.
+            else:
+                f.recover_after_hide(now)
+                self.left_shelter = True
+                self.hide_threat_at = float("-inf")
+        a.skip(now, f, reason)
+
+    def _alarm_route(self, f, now, reflex, threat):
+        a = self.alarm
+        if not a:
+            return False, None
+        if a.active and now >= a.until and a.target is not None:
+            self._alarm_abort(f, now, "window_elapsed")
+        a.advance(now)
+        if not a.active:
+            return False, None
+        if self.hiding.active:
+            if not a.decided:
+                a.skip(now, f, "existing_hide")
+            return False, None
+        pending = (f.key_node is not None or f.check is not None or f.asked is not None
+                   or f.history.pending or self.rest is not None
+                   or (reflex and reflex.use_since is not None))
+        if pending or (f.fleeing or f.recovery or f.search or f.relock) and not a.reverse:
+            if not a.decided or a.target is not None:
+                self._alarm_abort(f, now, "press_pending" if pending else "visual_priority")
+            return False, None
+        if not reflex or not reflex.playing:
+            if a.target is not None:
+                self._alarm_abort(f, now, "not_playing")
+            elif not a.decided:
+                a.skip(now, f, "not_playing")
+            return False, None
+        if not a.decided:
+            a.select(f, self.shelters, now)
+            if a.reverse:
+                f.flee(now)
+                # Same retreat mechanics and same checked corridor as GP-19.
+        if a.target is None:
+            return False, None
+        if now >= a.deadline or f.off_route or (a.reverse and not f.fleeing):
+            self._alarm_abort(f, now, "approach_timeout_or_lost")
+            return False, None
+        if a.reverse and f.turning_away:
+            return False, None
+        if abs(a.target - f.place) > MEMORY_NEAR:
+            if (a.reverse and f.place < a.target or not a.reverse and f.place > a.target):
+                self._alarm_abort(f, now, "passed")
+            return False, None
+        # Forward: keep following until the taught target or its live prompt.
+        # Reverse: brake near the target rather than overshooting it.
+        if not a.reverse and f.place < a.target and not reflex.hide_prompt:
+            return False, None
+        if a.look_until is None:
+            a.look_until = now + SHELTER_LOOK
+            a.last_look, a.turned = now, 0.
+        if now >= a.look_until:
+            self._alarm_abort(f, now, "prompt_missing")
+            return False, None
+        # Brake only within the bounded look window; RouteHiding alone may
+        # press E, and only after two stable live prompt observations.
+        f.pause_walk(now)
+        if reflex.hide_prompt or threat is not False:
+            return True, Command()
+        # As in ShelterMemory.seek, take at most a 60-degree look at the
+        # taught direction, and never turn on an unknown/visible threat.
+        dt = max(0., min(now - a.last_look, .3))
+        a.last_look = now
+        wanted = (f.route.nodes[a.target].heading - f.heading + 180) % 360 - 180
+        limit = min(TURN_SPEED * dt, SHELTER_TURN - a.turned)
+        turn = max(-limit, min(limit, wanted))
+        a.turned += abs(turn)
+        f.heading += turn
+        if f.recovery:
+            f.recovery.previous = None
+        return True, Command(turn=turn)
+
 
     def _yaw(self, at):
         """Куда повёрнута камера на кадре, снятом в момент at."""
@@ -534,6 +653,13 @@ class Session:
             turning = abs(yaw - self._yaw(at - .2)) > SPIN
             rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning, yaw)
             chosen = self.tracker.pick(rows)
+            if self.alarm and self.follower:
+                reflex = self.state.reflex
+                playing = bool(reflex and reflex.playing and at > self.alarm_nonplaying
+                               and not turning and not self.eyes.error)
+                self.alarm.observe(now, at, enemies, playing, self.follower.place)
+                if chosen and self.alarm.target is not None:
+                    self._alarm_abort(self.follower, now, "visual_priority", visual=True)
             if self.graph:
                 maybe_chaser = any(e.name in self.profile.chasers and e.sure >= CHASE_SURE for e in enemies)
                 # Same accepted tracker result as the ordinary escape logic.
@@ -741,6 +867,7 @@ def main():
     a.add_argument("--route", type=Path, help="папка маршрута, записанного teach.py")
     a.add_argument("--record-failures", action="store_true", help="кольцевая запись, F7 сохранить")
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
+    a.add_argument("--alarm-hide", action="store_true", help="FNAF offline: переждать тревогу охранника в ближайшем укрытии")
     a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--guard-avoid", action="store_true", help="уходить в сторону от патруля FNAF")
@@ -760,6 +887,8 @@ def main():
         a.error("--guard-timeout: от 0 до 1 секунды, не включая 0")
     if a.cv_threads:
         cv2.setNumThreads(a.cv_threads)
+    if a.alarm_hide and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
+        a.error("--alarm-hide требует --game fnaf --offline --route")
     if a.audio_alert and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
         a.error("--audio-alert требует --game fnaf --offline --route")
     if a.guard_avoid and a.game != "fnaf":
@@ -816,7 +945,7 @@ def main():
     profiles = []
     def new_session(history=None):
         current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder,
-                          audio_alert=a.audio_alert)
+                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide)
         current.cadence = Cadence(a.eyes_hz)
         if a.guard_avoid:
             current.patrol = Patrol(a.guard_timeout)
