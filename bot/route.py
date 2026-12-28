@@ -309,9 +309,14 @@ class InteractionHistory:
         return bool(self.route.nodes[i].tap) and i not in self.held and i not in self.confirmed
 
 
+END_TURN = 6.0  # градусы для проверки финиша с другого ракурса
+
+
 class Follower:
     """step(кадр, время) -> Command. done: дошли, lost: место не узнаём."""
-    def __init__(self, route, press=None, start=None, history=None, success=None):
+    def __init__(self, route, press=None, start=None, history=None, success=None, initial_fix=None):
+        if initial_fix:
+            start = initial_fix.node if initial_fix.node < len(route.nodes) - 3 else None
         self.route, self.press = route, press or {}
         self.success = success     # кадр -> видно ли, что нажатие сработало. None: игра этого не показывает
         self.check, self.failure = None, None     # (узел, до какого времени ждём ответа); почему дальше нельзя
@@ -320,6 +325,7 @@ class Follower:
         lost, start = start is None, start or 0
         self.place, self.at, self.heading = float(start), None, route.nodes[start].heading   # heading: наша оценка в системе маршрута
         self.seen_at, self.fix, self.done, self.lost = None, None, False, False
+        self.arrival = self.end_view = None
         self.history = history if history is not None and history.route is route else InteractionHistory(route)
         self._join(start)
         self.key, self.key_until = None, 0.0
@@ -341,6 +347,13 @@ class Follower:
         self.recovery = None
         self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
         self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране. None: только что
+
+        if initial_fix:
+            if lost:
+                self.end_view, self.left = initial_fix, END_TURN
+            else:
+                self.heading -= initial_fix.error
+                self.arrival = initial_fix
 
     def _join(self, node):
         # Нижняя граница поиска кнопок меняется при привязке, но сама по себе
@@ -447,6 +460,7 @@ class Follower:
         before, self.raw = self.raw, None if drift is None else drift - fix.error      # поворот камеры не снос
         self.drift = self.raw if None not in (before, self.raw) and before * self.raw > 0 else None      # один замер бывает ложным
         if fix:
+            self.arrival = fix
             self.seen_at = now
             pending = sum(d for _, d in self.turns)
             self.heading += 0.7 * (nodes[fix.node].heading - fix.error + pending - self.heading) if abs(
@@ -533,6 +547,7 @@ class Follower:
         """Прерываем поиск и нажатие. Первые шаги делаем от врага, видимого сейчас."""
         if now < self.flee_until:
             return False
+        self.end_view = None
         self.recovery = Recovery(self.place, self.recovery)
         self._finish_hold(now)
         if self.key_node is not None:
@@ -745,7 +760,18 @@ class Follower:
             span = self.span * (3 if self.search > 1 + 360 // SEARCH_STEP else 1)     # полный круг не помог: мы дальше, чем думали
             self.fix = fix = self.route.locate(
                 gray, self.place, span, span if self.span > SEARCH_SPAN else min(span, self.next_tap() - int(self.place)))
+        # На последних трёх узлах одного узнавания хватает, чтобы за такт
+        # оказаться на финише. Проверяем до изменения места и истории кнопок.
+        first, self.end_view = self.end_view, None
+        if fix and fix.node >= len(self.route.nodes) - 3:
+            if first is None:
+                self.end_view = fix
+                self.left = END_TURN
+                return Command()
+            if fix.node != first.node or abs(first.error - fix.error - END_TURN) > 4:
+                fix = None  # прежний кадр или другое место: тратим обычный шаг поиска
         if fix:
+            self.arrival = fix
             slipped = not recovery and SLIP[0] <= self.place - fix.node <= SLIP[1]
             self.place, self.heading = float(fix.node), self.route.nodes[fix.node].heading - fix.error
             self.floor = 0
