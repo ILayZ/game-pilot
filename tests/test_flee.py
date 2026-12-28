@@ -65,6 +65,26 @@ class FleeTest(unittest.TestCase):
         self.assertEqual(f.place, 20)
         self.assertFalse(commands[-1].hold)
 
+    def test_button_seen_before_the_shown_turn_is_not_pressed_yet(self):
+        # 28.12: нажал от входа в подсобку, и дорога назад пошла не с того места (062640, 073143)
+        f = follower()
+        f.route.nodes[20] = Node(RUN, 0, "e")
+        f.route.matcher = SimpleNamespace(prompted=lambda *_: True)
+        f.press = {"e": .4}
+        f.place, f.heading = 13.0, -171.0
+        self.assertIsNone(f._reach(GRAY, 0, .05, 20))
+        self.assertEqual(f.place, 13)
+        f.place, f.heading = 17.0, -5.0
+        self.assertIn("e", f._reach(GRAY, 1, .05, 20).hold)
+
+    def test_visible_button_at_the_end_is_pressed_whatever_the_heading(self):
+        f = follower()
+        f.route.nodes[20] = Node(RUN, 0, "e")
+        f.route.matcher = SimpleNamespace(prompted=lambda *_: True)
+        f.press = {"e": .4}
+        f.place, f.heading = 19.5, -171.0
+        self.assertIn("e", f._reach(GRAY, 0, .05, 20).hold)
+
     def test_interrupted_key_stays_pending_through_recovery(self):
         f = follower()
         f.route.nodes[20] = Node(RUN, 0, "e")

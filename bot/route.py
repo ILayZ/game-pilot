@@ -51,6 +51,7 @@ SHORT_WAIT = 2.0       # с: столько доходим, не считая у
 FEW = 250              # точек: меньше значит, что кадр тёмный
 PROMPT = 0.6           # сходство подсказки («Нажать E») с показанной: она на экране
 TAP_NEAR = 8           # узлов до нажатия: с этого места ждём подсказку
+TAP_TURN = 60          # градусов: показанный поворот к кнопке ещё впереди, нажимать рано
 TAP_WAIT = 8.0         # с: столько подбираемся к кнопке, потом жмём вслепую
 REACH_BACK = 1.2       # с: у кнопки, а её не видно: пятимся
 LOOK, LOOK_STEP = (30, 55, -30, -55, 0), 0.6     # градусы от показанного курса, с на каждый взгляд
@@ -797,7 +798,7 @@ class Follower:
         """Подбираемся к кнопке, пока не появится подсказка. None: ещё идём обычным путём."""
         node = self.route.nodes[tap]
         seen = self.route.matcher.prompted(gray, node.image)
-        if not seen and self.place < tap - 1:
+        if self.place < tap - 1 and (not seen or abs(node.heading - self.heading) > TAP_TURN):
             return None
         if self.reach_node != tap:
             self.reach_at = self.reach_seen = now
