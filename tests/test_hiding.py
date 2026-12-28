@@ -167,6 +167,36 @@ class HidingTest(unittest.TestCase):
         self.assertTrue(self.f.fleeing)
         self.assertIn("hide_left", [k for k, _ in self.events])
 
+    def leave(self):
+        self.enter()
+        t = 10.9
+        while "e" not in self.hands.down:
+            t += .2
+            self.tick(t, exit=True)
+            self.assertLess(t, 30)
+        self.tick(t + .5, exit=True)
+        self.tick(t + .7)
+        self.tick(t + .9)
+        self.assertEqual(self.session.hiding.phase, "idle")
+        return t + .9
+
+    def test_does_not_climb_back_without_a_new_threat(self):
+        """Run 031202, 28 Dec 2026: left the shelter, was finding the route and hid again for 14 s."""
+        left = self.leave()
+        recovery, self.f.recovery, self.f.search = self.f.recovery, None, 0      # found the route for a moment
+        with patch.object(self.f, "step", return_value=play.Command()):
+            self.tick(left + .2)
+        self.f.recovery, self.f.search = recovery, 1                              # and lost it again
+        for i in range(2, 30):
+            self.assertNotIn("e", self.tick(left + .2 * i, hide=True)[1])
+        self.assertEqual([k for k, _ in self.events].count("hide_start"), 1)
+
+    def test_climbs_back_when_a_threat_appears_again(self):
+        left = self.leave()
+        self.tick(left + .2)
+        keys = [self.tick(left + .2 + .2 * i, hide=True, enemies=enemy("guard"))[1] for i in range(1, 6)]
+        self.assertIn({"e"}, keys)
+
     def test_hard_limit_and_failed_exit_stops_without_motion(self):
         self.enter()
         self.assertEqual(self.tick(40.9, exit=True, enemies=enemy())[1], {"e"})

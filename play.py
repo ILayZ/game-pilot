@@ -92,6 +92,7 @@ class Session:
                        if offline and profile.hide_template and profile.exit_template
                        and Do.HIDE in profile.taps and Do.LEAVE_HIDING in profile.taps else None)
         self.hide_threat_at = float("-inf")
+        self.left_shelter = False
         self.hide_nodes = set()
         self.shelters = ShelterMemory(route, self.observer, self.log) if self.hiding and route else None
         self.eyes, self.told = None, float("-inf")
@@ -351,7 +352,9 @@ class Session:
         reflex = self.state.reflex
         # A recovery only follows a chase, so it is a threat by itself. A plain
         # search counts only while an enemy or a guard was seen recently.
-        chased = f.fleeing or f.recovery is not None
+        # After a shelter the bot is still finding the route, but nobody chases it.
+        self.left_shelter = self.left_shelter and not f.fleeing
+        chased = f.fleeing or f.recovery is not None and not self.left_shelter
         recent = chased or now - self.hide_threat_at <= THREAT_MEMORY
         eligible = chased or bool(f.search) and recent
         before = h.phase
@@ -391,6 +394,7 @@ class Session:
         f.at = now
         if before in ("leave_wait", "hidden") and h.phase == "idle" and not h.failure:
             f.recover_after_hide(now)
+            self.left_shelter, self.hide_threat_at = True, float("-inf")
         elif before == "enter_wait" and h.phase == "idle" and not h.failure:
             f.resume_failed_hide(now)
         return command
