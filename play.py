@@ -188,10 +188,8 @@ class Session:
     def _join_route(self, image, history):
         """Найти себя на маршруте и идти по нему."""
         fix = self.route.locate(small(image))
-        self.follower = Follower(self.route, self.profile.press, fix.node if fix else None, history,
-                                 self.observer.done if self.profile.done_template else None)   # None: ищет себя, поворачиваясь
-        if fix:
-            self.follower.heading -= fix.error
+        self.follower = Follower(self.route, self.profile.press, history=history, initial_fix=fix,
+                                 success=self.observer.done if self.profile.done_template else None)
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
 
     def _yield_to_patrol(self, f, now):
@@ -262,6 +260,8 @@ class Session:
         if f.done or f.lost:
             unresolved = sorted((f.history.skipped | f.history.pending) - f.history.confirmed)
             self.log("route_end", done=f.done and not unresolved, lost=f.lost, place=round(f.place, 1),
+                     node=f.arrival.node if f.done and f.arrival else None,
+                     points=int(f.arrival.points) if f.done and f.arrival else None,
                      unresolved=unresolved, held=sorted(f.history.held),
                      **({"mission": self.mission.summary()} if self.mission else {}))
             self.follower = None
