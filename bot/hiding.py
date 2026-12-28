@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .motor import Command
 from .route import SHARP, TURN_SPEED
+from .enemies import CHASE_SURE
 from .policy import HIDE_AT_LEAST
 
 PROMPT_STABLE = .15
@@ -68,7 +69,7 @@ class RouteHiding:
             self.failure = reason
         return Command()
 
-    def step(self, now, node, reflex, eligible, threat, recent_threat):
+    def step(self, now, node, reflex, eligible, threat, recent_threat, alarm_until=0.):
         """Return a command while hiding, or None to delegate to the route.
 
         threat=True/False/None means present/clear/unknown on a fresh detector
@@ -134,7 +135,7 @@ class RouteHiding:
                 self.clear_since = self.clear_last = None
             age = now - self.hidden_at
             clear = self.clear_since is not None and now - self.clear_since >= CLEAR_TIME
-            if age >= MAX_HIDDEN or (age >= HIDE_AT_LEAST and clear):
+            if age >= MAX_HIDDEN or (now >= alarm_until and age >= HIDE_AT_LEAST and clear):
                 if not inside:
                     return self._fail(now, node, "exit_prompt_missing", terminal=True)
                 self._emit("hide_exit_attempt", now, node,
@@ -242,27 +243,49 @@ class ShelterMemory:
         candidates = [i for i in self.nodes if abs(i - fix.node) <= MEMORY_NEAR]
         return min(candidates, key=lambda i: (abs(i - fix.node), i)) if candidates else None
 
+    def _origin(self, f, now):
+        fix, at = self.fix, self.fix_at
+        if (f.off_route or not fix or at is None or not 0 <= now - at <= PROMPT_GAP or
+                abs(fix.node - f.place) > MEMORY_NEAR):
+            return None
+        return int(f.place)
+
+    def _reverse_corridor(self, f, target, origin):
+        corridor = f.route.nodes[target:origin + 1]
+        # Exactly the existing escape gate, shared by GP-19 and GP-25.
+        return (not any(n.tap or not n.hold <= {"w", "shift"} for n in corridor[1:]) and
+                not any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > SHARP * 3
+                        for n in corridor))
+
+    def reverse_target(self, f, origin, distance=SHELTER_RANGE):
+        return next((i for i in sorted(self.nodes, reverse=True)
+                     if f.start <= i < origin and origin - i <= distance
+                     and self._reverse_corridor(f, i, origin)), None)
+
+    def alarm_target(self, f, now):
+        origin = self._origin(f, now)
+        if origin is None or f.search or f.recovery or f.relock:
+            return None
+        reverse = self.reverse_target(f, origin, ALARM_RANGE)
+        # Forward movement uses the ordinary follower, but cannot take a
+        # shortcut across a taught interaction (even one already confirmed).
+        forward = next((i for i in sorted(self.nodes)
+                        if origin <= i < len(f.route.nodes) and i-origin <= ALARM_RANGE
+                        and not any(n.tap for n in f.route.nodes[origin:i+1])), None)
+        candidates = [i for i in (forward, reverse) if i is not None]
+        return min(candidates, key=lambda i: (abs(i-origin), i < origin)) if candidates else None
+
     def begin_escape(self, f, now):
         """Only pick a short, already taught reverse corridor, never a guess."""
         self.cancel()
-        fix, at = self.fix, self.fix_at
+        origin = self._origin(f, now)
         self.fix = self.fix_at = None
-        if (f.off_route or not fix or at is None or not 0 <= now - at <= PROMPT_GAP or
-                abs(fix.node - f.place) > MEMORY_NEAR):
+        if origin is None:
             return
-        origin = int(f.place)
-        for i in sorted(self.nodes, reverse=True):
-            if not f.start <= i <= origin or not 1 <= origin - i <= SHELTER_RANGE:
-                continue
-            corridor = f.route.nodes[i:origin + 1]
-            # A turn-only node is traversable; an interaction, side/backward
-            # motion, or a sharp corner is not a verified reverse corridor.
-            if (any(n.tap or not n.hold <= {"w", "shift"} for n in corridor[1:]) or
-                    any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > SHARP * 3 for n in corridor)):
-                continue
-            self.target = i
-            self.log("hide_target", time=now, node=round(f.place, 1), target=i, reason="remembered_reverse_corridor")
-            break
+        self.target = self.reverse_target(f, origin)
+        if self.target is not None:
+            self.log("hide_target", time=now, node=round(f.place, 1), target=self.target,
+                     reason="remembered_reverse_corridor")
 
     def cancel(self):
         self.target = self.started = self.deadline = self.last_at = None
@@ -315,3 +338,85 @@ class ShelterMemory:
         f.heading += turn
         f.recovery.previous = None
         return Command(turn=turn)
+
+
+# GP-25: one catch episode, one fixed danger window. Detector source times
+# are distinct; repeated polling of the same result cannot create an alarm.
+ALARM_RANGE = SHELTER_RANGE
+ALARM_WINDOW = 35.
+ALARM_APPROACH = 8.
+ALARM_FRESH = .6
+
+
+class GuardAlarm:
+    def __init__(self, log):
+        self.log = log
+        self.last = float("-inf")
+        self.first = None
+        self.latched = False
+        self.until = None
+        self.cooldown_until = float("-inf")
+        self.target = self.deadline = self.look_until = None
+        self.reverse = self.hiding = False
+        self.decided = False
+
+    @property
+    def active(self):
+        return self.until is not None
+
+    def observe(self, now, at, enemies, playing, node):
+        if not playing:
+            self.first = None
+            return
+        if not 0 <= now - at < ALARM_FRESH:
+            self.first = None
+            return
+        if at <= self.last:
+            return
+        self.last = at
+        guard = next((e for e in enemies if e.name == "guard" and e.sure >= CHASE_SURE
+                      and e.height >= .9 and abs(e.angle) <= 15), None)
+        if guard is None:
+            self.first, self.latched = None, False
+            return
+        if self.latched:
+            return
+        if self.first is None or at - self.first >= ALARM_FRESH:
+            self.first = at
+            return
+        self.latched = True
+        self.first = None
+        if self.active or at < self.cooldown_until:
+            return
+        self.until = at + ALARM_WINDOW
+        self.cooldown_until = self.until
+        self.decided = False
+        self.log("alarm_start", time=now, source_time=at, node=round(node, 1),
+                 angle=guard.angle, height=guard.height, until=self.until)
+
+    def select(self, f, memory, now):
+        self.decided = True
+        self.target = memory.alarm_target(f, now) if memory else None
+        if self.target is None:
+            self.skip(now, f, "no_nearby_verified_shelter")
+            return
+        self.reverse = self.target < int(f.place)
+        self.deadline = min(self.until, now + ALARM_APPROACH)
+        self.log("alarm_hide", time=now, node=round(f.place, 1), target=self.target,
+                 direction="reverse" if self.reverse else "forward", reason="remembered_shelter")
+
+    def skip(self, now, f, reason):
+        self.decided = True
+        self.log("alarm_skip", time=now, node=round(f.place, 1), target=self.target, reason=reason)
+        self.target = self.deadline = self.look_until = None
+        self.reverse = False
+
+    def advance(self, now):
+        if self.active and now >= self.until:
+            self.end(now, "window_elapsed")
+
+    def end(self, now, reason):
+        if self.active:
+            self.log("alarm_end", time=now, reason=reason, until=self.until)
+        self.until = self.target = self.deadline = self.look_until = None
+        self.reverse = self.hiding = False
