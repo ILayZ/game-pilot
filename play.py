@@ -33,6 +33,8 @@ from bot.patrol import Patrol
 from bot.latency import Cadence, Profile, RunWriter
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, small
+from bot.route_graph import GRAPH_FILE, GraphError, RouteGraph
+from bot.graph_playback import GraphRoutes, GraphRun
 from bot.west_arcade import Mission, Resume
 from bot.state import BotState, Scene, View
 from bot.strategist import PASSED, SCAN_MODEL, DailyLimit, ask, describe, encode, look, model
@@ -79,9 +81,17 @@ class Session:
         self.asked_image, self.same = None, 0
         self.lost = 0                   # ответов «не игра» подряд, обзор их не обнуляет
         self.scan, self.ways = None, queue.Queue()
-        self.route, self.offline = route, offline      # offline: Gemini не спрашиваем совсем
+        self.graph = None
+        if isinstance(route, GraphRoutes):
+            if not offline:
+                raise GraphError("graph playback requires offline mode")
+            if route.graph.required_goals and not profile.done_template:
+                raise GraphError("graph goals require visual interaction confirmation")
+            self.graph = history if isinstance(history, GraphRun) and history.routes is route else GraphRun(route, self.log)
+            self.graph.log = self.log
+        self.route, self.offline = (None if self.graph else route), offline      # offline: Gemini не спрашиваем совсем
         self.mission_key = None
-        self.mission = Mission.load(route) if profile.name == "fnaf" and route else None
+        self.mission = Mission.load(self.route) if profile.name == "fnaf" and self.route else None
         if isinstance(history, Resume):
             if self.mission and not history.mission.ended and history.history.route is route:
                 self.mission, history = history.mission, history.history
@@ -94,11 +104,11 @@ class Session:
         self.hide_threat_at = float("-inf")
         self.left_shelter = False
         self.hide_nodes = set()
-        self.shelters = ShelterMemory(route, self.observer, self.log) if self.hiding and route else None
+        self.shelters = ShelterMemory(self.route, self.observer, self.log) if self.hiding and self.route else None
         self.eyes, self.told = None, float("-inf")
         self.cadence = Cadence(EYES_HZ)
         self.profile_loop = self.accepted = self.frame_at = None
-        if route:
+        if self.route:
             self._join_route(window.grab(), history)
         self.audio = None
         self.audio_started_at = None
@@ -199,6 +209,13 @@ class Session:
 
     def history(self):
         """Что передать следующей сессии. Попытка кончилась: ничего."""
+        if self.graph:
+            # F8 never resets confirmed goals or blindly restarts a segment.
+            # Deliberately fail closed on pause: restart play.py from a fresh
+            # attempt and visually verified start anchor.
+            if not self.graph.done:
+                self.graph.stop("paused_restart_required")
+            return self.graph
         over = self.state.view is not None and self.state.view.scene is Scene.GAMEOVER
         if self.finished or over or not self.follower:
             return None
@@ -232,6 +249,57 @@ class Session:
             f.pause_walk(now)
         return action in ("step", "hold", "recover")
 
+    def _graph_tick(self, image, now):
+        g = self.graph
+        self.walking = False
+        if self.observer.over(image):
+            g.stop("game_over")
+        if g.failure or g.done:
+            self.hands.release()
+            self.finished = g.failure or "граф маршрута пройден"
+            return False
+        self._watch_enemies(image, now)
+        edge = g.next_edge(small(image), now)
+        if edge:
+            self.route = g.routes.routes[edge.id]
+            self.follower = Follower(self.route, self.profile.press, start=0,
+                                     success=self.observer.done if self.profile.done_template else None)
+            self.shelters = ShelterMemory(self.route, self.observer, self.log) if self.hiding else None
+            self.hide_nodes = set()
+            self.mission_key = None
+            self.noted = 0.
+        # This tick never moves: the next fresh frame goes through the normal
+        # Follower/Session safety and detector path.
+        self.hands.release()
+        if g.failure:
+            self.finished = g.failure
+            return False
+        return True
+
+    def _graph_end(self, image, now):
+        g, f = self.graph, self.follower
+        self.hands.release()
+        self.walking = False
+        if f.failure:
+            g.stop(f.failure)
+        elif f.done:
+            if self.hiding and self.hiding.active:
+                g.stop("unresolved_shelter_on_edge")
+            elif g.arrive(small(image), now, f.history.confirmed):
+                self.follower = None
+        else:
+            touched = bool(f.history.pending or f.history.held or f.history.confirmed or f.history.skipped
+                           or f.history.tries or f.key_node is not None or f.check or f.asked is not None
+                           or self.hiding and self.hiding.active)
+            if g.abandon(small(image), now, touched=touched):
+                self.follower = None
+        if g.done or g.failure:
+            self.finished = g.failure or "граф маршрута пройден"
+            self.log("route_end", done=g.done, lost=bool(g.failure), graph=True,
+                     confirmed=list(g.confirmed), reason=g.failure)
+            return False
+        return True
+
     def _follow(self, image, now) -> bool:
         f = self.follower
         if self.offline and self.observer.over(image):
@@ -241,9 +309,13 @@ class Session:
                          phase=self.hiding.phase)
             if self.mission:
                 self._mission_event(self.mission.end())
+            if self.graph:
+                self.graph.stop("game_over")
             self.log("route_end", done=False, lost=False, over=True, place=round(f.place, 1))
             self.follower, self.finished = None, "игра окончена"
             return False
+        if self.graph and (f.done or f.lost or f.failure or self.graph.expired(now)):
+            return self._graph_end(image, now)
         self._watch_enemies(image, now)
         known = set(f.history.confirmed)
         if self.hiding and not f.failure:
@@ -291,7 +363,10 @@ class Session:
                                                                error=f.fix.error, scale=f.fix.scale),
                                 holding=f.key_node, pending=sorted(f.history.pending),
                                 held=sorted(f.history.held), confirmed=sorted(f.history.confirmed),
-                                skipped=sorted(f.history.skipped), tries=dict(f.history.tries), waiting=f.check and f.check[0])
+                                skipped=sorted(f.history.skipped), tries=dict(f.history.tries), waiting=f.check and f.check[0],
+                                **({"edge": self.graph.active.id} if self.graph and self.graph.active else {}))
+        if self.graph and (f.done or f.lost or f.failure):
+            return self._graph_end(image, now)
         if f.failure:
             self.hands.release()
             self.log("interaction_failed", reason=f.failure, place=round(f.place, 1), pending=sorted(f.history.pending),
@@ -336,7 +411,8 @@ class Session:
         for node in sorted(f.history.confirmed - known):
             if self.mission:
                 self._mission_event(self.mission.confirm(node))
-            self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0))
+            self.log("interaction_confirmed", node=node, tries=f.history.tries.get(node, 0),
+                     **({"edge": self.graph.active.id} if self.graph and self.graph.active else {}))
         if self.mission:
             if f.key_node is not None and f.key_node != self.mission_key:
                 self._mission_event(self.mission.press(f.key_node))
@@ -435,6 +511,12 @@ class Session:
             turning = abs(yaw - self._yaw(at - .2)) > SPIN
             rows = [] if stale or self.eyes.error else self.tracker.update(at, enemies, turning, yaw)
             chosen = self.tracker.pick(rows)
+            if self.graph:
+                maybe_chaser = any(e.name in self.profile.chasers and e.sure >= CHASE_SURE for e in enemies)
+                # Same accepted tracker result as the ordinary escape logic.
+                # A rejected but visible chaser is uncertainty, not clearance.
+                threat = None if stale or self.eyes.error else (True if chosen else None if maybe_chaser else False)
+                self.graph.observe_threat(now, threat)
             if self.patrol and rows:
                 self.patrol.observe(rows, at, yaw, turning)
             candidates = []
@@ -459,7 +541,7 @@ class Session:
         elif at > self.told and now - at < 0.6:
             self.told = at
             enemy = chosen.enemy if chosen else None
-            started = enemy and not (self.hiding and self.hiding.active) and self.follower.flee(now, enemy.angle)
+            started = enemy and self.follower is not None and not (self.hiding and self.hiding.active) and self.follower.flee(now, enemy.angle)
             if started and self.profile_loop:
                 self.accepted = now
                 self.profile_loop.count("accepted")
@@ -564,6 +646,8 @@ class Session:
         if self.offline:
             if self.follower:
                 return self._follow(image, now)
+            if self.graph:
+                return self._graph_tick(image, now)
             self.finished = "место на маршруте не найдено"
             return False
         try:
@@ -661,7 +745,21 @@ def main():
         a.error("--audio-cue доступен только для fnaf")
     profile = load(a.game)
     guide = a.guide.read_text(encoding="utf-8") if a.guide else ""
-    route = Route(a.route, Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)) if a.route else None
+    route = None
+    if a.route:
+        matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)
+        if (a.route / GRAPH_FILE).exists():
+            if not a.offline or a.turn_test:
+                a.error("graph route requires --offline and cannot be used with --turn-test")
+            try:
+                graph = RouteGraph.load(a.route)
+                if graph.required_goals and not profile.done_template:
+                    raise GraphError("graph goals require visual interaction confirmation")
+                route = GraphRoutes.load(graph, matcher)
+            except GraphError as exc:
+                a.error(str(exc))
+        else:
+            route = Route(a.route, matcher)
     scale = a.counts_per_degree or profile.counts_per_degree
     if not profile.tested:
         print(f"Профиль {profile.name} на живой игре ещё не проверен: начните без --control, потом --turn-test")
