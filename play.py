@@ -122,7 +122,7 @@ class Session:
             if reason:
                 self.recorder.event(kind, details=data)
                 self.recorder.trigger(reason)
-            elif kind.startswith(("hide_", "alert_")) or kind in ("recovery_candidate", "route_recovered"):
+            elif kind.startswith(("hide_", "alert_")) or kind in ("recovery_candidate", "route_recovered", "search_match"):
                 self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
@@ -323,6 +323,9 @@ class Session:
         return self._dispatch(command)
 
     def _log_recovery_candidates(self, f):
+        for event in f.search_events:
+            self.log("search_match", **event)
+        f.search_events.clear()
         for event in f.recovery_events:
             self.log("recovery_candidate", **event)
         f.recovery_events.clear()
