@@ -33,6 +33,8 @@ from bot.hiding import (RouteHiding, ShelterMemory, GuardAlarm, THREAT_MEMORY,
 from bot.tracking import Tracker
 from bot.patrol import Patrol
 from bot.latency import Cadence, Profile, RunWriter
+from bot.series_control import cancelled, reason as stop_reason, request as request_stop
+from bot.reflex import playing as series_playing
 from bot.recorder import Recorder, RecordedInput
 from bot.route import Follower, Matcher, Route, TURN_SPEED, small
 from bot.route_graph import GRAPH_FILE, GraphError, RouteGraph
@@ -471,7 +473,8 @@ class Session:
             name = self._save(image) if self.frames else None
             self.log("follow", place=round(f.place, 1), search=f.search, dodges=f.dodges, drift=f.drift and round(f.drift), points=f.fix and f.fix.points, error=f.fix and round(f.fix.error, 1),
                      fleeing=f.fleeing, seen=self.eyes and [[e.name, round(e.sure, 2), round(e.angle), round(e.height, 2)] for e in self.eyes.seen[1]],
-                     heading=round(f.heading), hold=sorted(command.hold), frame=name)
+                     heading=round(f.heading), hold=sorted(command.hold), frame=name,
+                     **({"taught_wait": getattr(f, "taught_wait", False)} if getattr(self, "series_mode", False) else {}))
         if f.done or f.lost:
             unresolved = sorted((f.history.skipped | f.history.pending) - f.history.confirmed)
             self.log("route_end", done=f.done and not unresolved, lost=f.lost, place=round(f.place, 1),
@@ -1020,7 +1023,20 @@ def main():
     a.add_argument("--turn-test", action="store_true")
     a.add_argument("--counts-per-degree", type=float, help="чувствительность мыши (иначе из профиля), подобрать через --turn-test")
     a.add_argument("--minutes", type=float, default=4.0)
+    a.add_argument("--series-stop-file", type=Path, help=argparse.SUPPRESS)
+    a.add_argument("--series-log", type=Path, help=argparse.SUPPRESS)
     a = a.parse_args()
+    if a.series_stop_file or a.series_log:
+        runs = (Path(__file__).resolve().parent/"runs").resolve()
+        if not (a.series_stop_file and a.series_log and a.game=="fnaf"
+                and a.control and a.now and a.offline and a.route):
+            raise SystemExit("служебные параметры серии требуют FNAF offline --now --control --route")
+        a.series_stop_file, a.series_log = a.series_stop_file.resolve(), a.series_log.resolve()
+        if (not a.series_log.is_relative_to(runs) or not a.series_stop_file.is_relative_to(runs)
+                or a.series_log.parent!=a.series_stop_file.parent or a.series_log.exists()):
+            raise SystemExit("некорректная или существующая папка журнала серии")
+        if cancelled(a.series_stop_file):
+            raise SystemExit("Попытка остановлена до старта")
     if not (a.turn_test or a.offline) and not os.environ.get("GEMINI_API_KEY"):
         raise SystemExit("Задайте переменную окружения GEMINI_API_KEY")
     if a.now and not a.control:
@@ -1062,7 +1078,7 @@ def main():
     if not profile.tested:
         print(f"Профиль {profile.name} на живой игре ещё не проверен: начните без --control, потом --turn-test")
     window = GameWindow(profile.processes, profile.title, profile.required_argument)
-    path = Path(__file__).parent / "runs" / time.strftime("play_%Y%m%d_%H%M%S.jsonl")
+    path = a.series_log or Path(__file__).parent / "runs" / time.strftime("play_%Y%m%d_%H%M%S.jsonl")
     path.parent.mkdir(exist_ok=True)
     began = time.monotonic()
 
@@ -1087,7 +1103,7 @@ def main():
     if recorder:
         backend = RecordedInput(backend, recorder, a.control)
     hands = Hands(backend,
-                  lambda: window.focused() and time.monotonic() < deadline and (not (a.smooth or a.shelter_cameras) or not stopped()), scale)
+                  lambda: window.focused() and time.monotonic() < deadline and (not (a.smooth or a.shelter_cameras) or not stopped()) and not cancelled(a.series_stop_file), scale)
     print("УПРАВЛЕНИЕ: ввод будет отправляться" if a.control else "НАБЛЮДЕНИЕ: ввода нет")
     print("Перейдите в окно игры. F8: старт и пауза, F9: выход.")
     pressed(0x77), pressed(0x78)     # сбросить старые нажатия
@@ -1096,11 +1112,13 @@ def main():
     saving = False
     writer = None if recorder else RunWriter(path)
     profiles = []
+    series_reason, series_end_at, series_paused = "program_failed", None, False
     motion = MotionStats()
     def new_session(history=None):
         motion.reset_tick()
-        current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder,
+        current = Session(profile, window, hands, log, a.objective, None if a.series_log else writer, guide, route, a.offline, history, recorder,
                           audio_alert=a.audio_alert, alarm_hide=a.alarm_hide, shelter_cameras=a.shelter_cameras, smooth=a.smooth, motion_stats=motion)
+        current.series_mode = bool(a.series_log)
         current.cadence = Cadence(a.eyes_hz)
         if a.guard_avoid:
             current.patrol = Patrol(a.guard_timeout)
@@ -1115,9 +1133,13 @@ def main():
     try:
         if a.now:
             from drive import Drive
-            drive = Drive(scale, window)
-            drive.focus()
+            drive = (Drive(scale, window, cancelled=lambda: cancelled(a.series_stop_file))
+                     if a.series_log else Drive(scale, window))
             eyes = ReflexObserver(profile)
+            if a.series_log:
+                drive.check()
+            else:
+                drive.focus()
             if not profile.pause_template or eyes.paused(window.grab()):
                 drive.run("esc:0.08 wait:0.6")
             deadline = time.monotonic() + a.minutes * 60
@@ -1125,15 +1147,27 @@ def main():
             if a.audio_cue or a.audio_alert:
                 session.start_audio()
             log("start", objective=a.objective)
-        while not stopped():
+        while True:
+            if a.series_log and cancelled(a.series_stop_file):
+                series_reason = "f9" if stop_reason(a.series_stop_file)=="f9" else "stop_requested"
+                break
+            if stopped():
+                series_reason = "f9"
+                request_stop(a.series_stop_file,"f9")
+                break
             start = time.monotonic()
             if deadline and start >= deadline:
                 print("Время вышло.")
+                series_reason = "time_limit"
                 break
             if session is None and isinstance(history, Resume) and pressed(0x75) and window.focused():
                 log("mission", **history.mission.end("new_attempt"))
                 history = None
             if pressed(0x77) and window.focused():
+                if a.series_log:
+                    series_reason = "f9"  # manual intervention ends this comparative attempt
+                    request_stop(a.series_stop_file,"f9")
+                    break
                 hands.release()
                 deadline = deadline or start + a.minutes * 60
                 if a.turn_test:
@@ -1167,19 +1201,32 @@ def main():
             if session and not active:
                 log("pause", reason=session.finished or "окно игры не впереди или время вышло")
                 if a.now:
+                    series_reason = ("f9" if stop_reason(a.series_stop_file)=="f9" else
+                                     "stop_requested" if stop_reason(a.series_stop_file) else
+                                     "focus_lost" if not window.focused() else "session_end")
                     break
                 history = session.history()
                 session.close()
                 session = None
             time.sleep(max(0.005, TICK - (time.monotonic() - start)))
     finally:
+        series_end_at = round(time.monotonic()-began,2)
         try:
             if session:
                 session.close()
             else:
                 hands.release()
             view = session.state.view if session else None
-            if a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
+            if a.series_log:
+                if window.focused():
+                    image = window.grab()
+                    if not (eyes.paused(image) or eyes.over(image)) and series_playing(image, profile.menu_bar):
+                        # Stop-file must not block the final, focus-checked pause.
+                        Drive(scale, window).run("esc:0.08 wait:0.6")
+                    if window.focused():
+                        image = window.grab()
+                        series_paused = bool(eyes.paused(image) or eyes.over(image))
+            elif a.now and window.focused() and (a.offline or view and view.scene is not Scene.GAMEOVER):
                 if a.shelter_cameras:
                     image = window.grab()
                     if watch_open(image, profile.menu_bar) or session and session.watch_unverified:
@@ -1190,13 +1237,24 @@ def main():
                     drive.run("esc:0.08")
         finally:
             log("motion_summary", smooth=a.smooth, **motion.report())
+            if a.series_log:
+                log("series_end", reason=series_reason, paused=series_paused,
+                    end_t=series_end_at, finished=session.finished if session else None)
+            journal_complete = False
             if recorder:                 # после паузы: пока пишем на диск, игра не должна идти
                 drained = recorder.close()
+                journal_complete = bool(drained and not recorder.drops.get("logs") and not recorder.errors)
                 print("Запись завершена:", drained, "пропуски:", dict(recorder.drops), "ошибки:", list(recorder.errors))
             if writer:
                 drained = writer.close()
+                journal_complete = bool(drained and not writer.drops.get("logs") and not writer.errors)
                 if not drained or writer.drops or writer.errors:
                     print("Журнал:", drained, dict(writer.drops), list(writer.errors))
+            if a.series_log:
+                receipt = path.with_suffix(".status.json")
+                temp = receipt.with_suffix(".tmp")
+                temp.write_text(json.dumps(dict(version=1,journal_complete=journal_complete)), encoding="utf-8")
+                temp.replace(receipt)
             if profiles:
                 report = path.with_suffix(".latency.json")
                 report.write_text(json.dumps([p.report() for p in profiles], indent=2), encoding="utf-8")
