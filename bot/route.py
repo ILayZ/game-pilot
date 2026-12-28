@@ -5,6 +5,7 @@
 """
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,7 @@ RECOVERY_RELOCK = 3.0  # с: не выбрасываем область сраз
 SEARCH_LIMIT = 30.0   # с на обычный поиск, включая повторные попытки
 SEARCH_SPAN = 14       # узлов в обе стороны
 TURN_SPEED = 300       # градусов в секунду
+TURN_ACCEL = 900       # градусов/с²: плавный режим, только обычный ход
 BLACK = 8              # яркость: темнее этого не видно ничего
 BLACK_WAIT = 4.0       # с
 DARK = 3               # медиана яркости узла: показан в темноте
@@ -397,10 +399,12 @@ END_NODES = round(SEARCH_AFTER / STEP) + 2      # столько узлов до
 
 class Follower:
     """step(кадр, время) -> Command. done: дошли, lost: место не узнаём."""
-    def __init__(self, route, press=None, start=None, history=None, success=None, initial_fix=None):
+    def __init__(self, route, press=None, start=None, history=None, success=None, initial_fix=None, smooth=False):
         if initial_fix:
             start = initial_fix.node if initial_fix.node < len(route.nodes) - END_NODES else None
         self.route, self.press = route, press or {}
+        self.smooth, self.turn_velocity = smooth, 0.0
+        self.smooth_suspended, self.turn_dt = False, 0.0
         self.success = success     # кадр -> видно ли, что нажатие сработало. None: игра этого не показывает
         self.check, self.failure = None, None     # (узел, до какого времени ждём ответа); почему дальше нельзя
         self.asked, self.shown, self.stale = None, 0, False     # чьего ответа ждём; надпись на прошлом кадре; была ещё до первого нажатия
@@ -501,6 +505,65 @@ class Follower:
             self.tap_from = i + 1
 
     def step(self, gray, now, delay=0.12) -> Command:
+        command = self._step(gray, now, delay)
+        if self.smooth and not command.smooth:
+            self.turn_velocity = 0.0
+        return command
+
+    @property
+    def smooth_path(self):
+        return self.smooth and not self.smooth_suspended and not (self.recovery or self.relock)
+
+    def reconcile_turn(self, command, segments, ok):
+        """Replace an optimistically planned turn with successful actual input."""
+        sent = sum(turn for _, turn in segments)
+        self.heading += sent - command.turn
+        if self.turns and self.turns[-1] == (None, command.turn):
+            self.turns.pop()
+            self.turns.extend(segments)
+        self.turn_velocity = sent / self.turn_dt if command.smooth and ok and self.turn_dt > 0 else 0.0
+
+    def _target_heading(self, index):
+        nodes = self.route.nodes
+        first = nodes[index]
+        if not self.smooth_path:
+            target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
+            return first.heading if abs(target.heading - first.heading) > SHARP else target.heading
+        headings = [first.heading]
+        if first.hold and not first.tap and not first.after:
+            for node in nodes[index + 1:index + LOOKAHEAD + 1]:
+                if (not node.hold or node.tap or node.after
+                        or abs(node.heading - headings[-1]) > SHARP
+                        or abs(node.heading - first.heading) > SHARP):
+                    break
+                headings.append(node.heading)
+        return sum(headings) / len(headings)
+
+    def _can_advance_stationary(self, node):
+        nodes = self.route.nodes
+        if not self.smooth_path:
+            return abs(nodes[node + 1].heading - self.heading) < SHARP
+        return (not nodes[node + 1].after and
+                abs(nodes[node].heading - self.heading) < 3 and
+                abs(nodes[node + 1].heading - self.heading) < 3)
+
+    def _smooth_turn(self, error, dt):
+        if dt <= 0 or error == 0:
+            self.turn_velocity = 0.0
+            return 0.0
+        increment = TURN_ACCEL * dt
+        # Reserve braking distance for the next tick as well as this one.
+        speed = min(TURN_SPEED, max(increment,
+                    math.sqrt(increment ** 2 + 2 * TURN_ACCEL * abs(error)) - increment))
+        want = math.copysign(speed, error)
+        velocity = max(self.turn_velocity - increment, min(self.turn_velocity + increment, want))
+        # A suddenly changed target or an interrupt takes priority over ramping.
+        # Never turn past the target, or continue in the wrong direction.
+        turn = math.copysign(min(abs(error), abs(velocity * dt)), error) if velocity * error > 0 else 0.0
+        self.turn_velocity = turn / dt
+        return turn
+
+    def _step(self, gray, now, delay=0.12) -> Command:
         self.gray = gray
         nodes, dt = self.route.nodes, 0.0 if self.at is None else min(now - self.at, 0.3)
         # Команда прошлого такта ушла в его конце, а такт в темноте длится до 0,4 с: на этом кадре её ещё не видно.
@@ -571,7 +634,7 @@ class Follower:
                 nodes[fix.node].heading - fix.error + pending - self.heading) < 60 else 0
             ahead = 1 if fix.scale > 1.08 else 0
             node = fix.node
-            while node + 1 < len(nodes) and not nodes[node].hold and not nodes[node].tap and abs(nodes[node + 1].heading - self.heading) < SHARP:
+            while node + 1 < len(nodes) and not nodes[node].hold and not nodes[node].tap and self._can_advance_stationary(node):
                 node += 1            # здесь только поворачивались, и поворот уже сделан: пора идти, а не стоять
             step = node + ahead - self.place
             if self.place > self.best + 0.5:
@@ -603,11 +666,9 @@ class Follower:
                 return command
         if self._stuck(now):
             return Command(frozenset({self.dodge, "shift"}))
-        target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
-        if abs(target.heading - nodes[index].heading) > SHARP:       # крутой поворот показан на месте: не срезаем
-            target = nodes[index]
-        error = target.heading - self.heading
-        aligned = abs(error) < SHARP
+        error = self._target_heading(index) - self.heading
+        tolerance = 3 if self.smooth_path and not nodes[index].hold else SHARP
+        aligned = abs(error) < tolerance
         short = self._short(fix, now)
         if short:
             error = nodes[fix.node].heading - self.heading
@@ -632,11 +693,13 @@ class Follower:
         if self.done:
             return Command()
         limit = TURN_SPEED * dt
-        turn = max(-limit, min(limit, error * (1 if abs(error) > 20 else min(1, GAIN * dt))))
+        self.turn_dt = dt
+        turn = (self._smooth_turn(error, dt) if self.smooth_path else
+                max(-limit, min(limit, error * (1 if abs(error) > 20 else min(1, GAIN * dt)))))
         self.heading += turn
         self.turns.append((None, turn))
         go = index
-        while go + 1 < len(nodes) and not nodes[go].hold and not nodes[go].tap and abs(nodes[go + 1].heading - self.heading) < SHARP:
+        while go + 1 < len(nodes) and not nodes[go].hold and not nodes[go].tap and self._can_advance_stationary(go):
             go += 1              # поворот на месте уже сделан: не стоять, а идти, как дальше по показу
         hold = nodes[go].hold if aligned and index < len(nodes) - 1 else frozenset()
         if short and aligned:
@@ -645,12 +708,13 @@ class Follower:
             hold |= {"d" if self.drift > 0 else "a"}
         if "w" not in hold:
             self.past = []
-        return Command(hold, None, turn)
+        return Command(hold, None, turn, smooth=self.smooth_path)
 
     def flee(self, now, angle=0.0):
         """Прерываем поиск и нажатие. Первые шаги делаем от врага, видимого сейчас."""
         if now < self.flee_until:
             return False
+        self.turn_velocity = 0.0
         self._end_candidate("interrupted")
         self.ordinary = None
         tentative = self.relock is not None
@@ -682,6 +746,7 @@ class Follower:
 
     def suspend_for_hide(self):
         """Keep pending actions and the awaited answer, but discard partially executed input."""
+        self.turn_velocity = 0.0
         self.key_until, self.key, self.key_node = 0., None, None
         self.check, self.blind_tap = None, None
         self.reach_node = -1
@@ -763,6 +828,7 @@ class Follower:
 
     def pause_walk(self, now):
         """Боковой шаг не превращается в пройденные узлы или застревание."""
+        self.turn_velocity = 0.0
         if self.at is not None and self.reach_node >= 0:
             self.reach_at += now - self.at
             self.reach_seen += now - self.at

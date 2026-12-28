@@ -60,12 +60,42 @@ SPIN = 30            # градусов за 0,2 с: кадр смазан, ра
 EYES_HZ = 5     # Гц по умолчанию до замеров на ноутбуке
 
 
+class MotionStats:
+    """One aggregate per run, actual quantized mouse input."""
+    def __init__(self):
+        self.standing_turn_seconds = self.max_speed_change = 0.
+        self.w_stops = 0
+        self.reset_tick()
+
+    def reset_tick(self):
+        self.at = None
+        self.speed = 0.
+        self.walking = False
+
+    def record(self, at, held, turn):
+        dt = TICK if self.at is None else min(.3, max(.001, at - self.at))
+        speed = turn / dt
+        walking = "w" in held
+        self.w_stops += int(self.walking and not walking)
+        if turn and not ({"w", "a", "s", "d"} & held):
+            self.standing_turn_seconds += dt
+        self.max_speed_change = max(self.max_speed_change, abs(speed - self.speed))
+        self.at, self.speed, self.walking = at, speed, walking
+
+    def report(self):
+        return dict(standing_turn_seconds=round(self.standing_turn_seconds, 3),
+                    w_stops=self.w_stops,
+                    max_turn_speed_change_deg_s=round(self.max_speed_change, 3))
+
+
 class Session:
     """От F8 до паузы: между сессиями сохраняем только историю нажатий маршрута."""
-    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False):
+    def __init__(self, profile, window, hands, log, objective=None, frames=None, guide="", route=None, offline=False, history=None, recorder=None, audio_alert=False, alarm_hide=False, smooth=False, motion_stats=None):
         self.profile, self.skills = profile, frozenset(profile.taps)
         self.window, self.hands, self._log = window, hands, log
         self.recorder = recorder
+        self.smooth = smooth
+        self.motion_stats = motion_stats
         self.submissions = {}
         self.last_result = float("-inf")
         self.yaw, self.yaws = 0.0, deque([(float("-inf"), 0.0)], maxlen=64)     # (когда поворот виден на экране, сумма градусов)
@@ -141,20 +171,36 @@ class Session:
                 self.recorder.event(kind, details=data)
         self._log(kind, **data)
 
-    def _dispatch(self, command):
+    def _dispatch(self, command, route_follower=None):
         if self.recorder:
             self.recorder.event("command", hold=sorted(command.hold), tap=command.tap, turn=command.turn)
         stats = self.profile_loop
         if stats:
             dispatch = time.monotonic()
             stats.add("policy", dispatch - self.captured)
-        ok = self.hands.apply(command)
+        ok = False
+        try:
+            if getattr(command, "smooth", False):
+                end = self.frame_at + TICK - .005 if self.frame_at is not None else None
+                ok = self.hands.apply(command, until=end)
+            else:
+                ok = self.hands.apply(command)
+        finally:
+            if self.smooth:
+                segments = self.hands.last_segments
+                if route_follower is not None:
+                    route_follower.reconcile_turn(command, segments, ok)
+                for sent_at, turn in segments:
+                    self.yaw += turn
+                    self.yaws.append((sent_at + SEEN_AFTER, self.yaw))
+            if self.motion_stats:
+                self.motion_stats.record(time.monotonic(), self.hands.down, self.hands.last_turn)
         if stats:
             sent = time.monotonic()
             stats.add("dispatch", sent - dispatch)
             if ok and self.accepted is not None and command.hold:
                 stats.add("escape", sent - self.accepted)
-        if command.turn:
+        if command.turn and not self.smooth:
             self.yaw += command.turn
             self.yaws.append((time.monotonic() + SEEN_AFTER, self.yaw))
         if self.recorder:
@@ -240,7 +286,7 @@ class Session:
         """Найти себя на маршруте и идти по нему."""
         fix = self.route.locate(small(image))
         self.follower = Follower(self.route, self.profile.press, history=history, initial_fix=fix,
-                                 success=self.observer.done if self.profile.done_template else None)
+                                 success=self.observer.done if self.profile.done_template else None, smooth=self.smooth)
         self.log("route", found=fix and fix.node, points=fix and fix.points, total=len(self.route.nodes))
 
     def _waits(self, f, now):
@@ -285,7 +331,7 @@ class Session:
         if edge:
             self.route = g.routes.routes[edge.id]
             self.follower = Follower(self.route, self.profile.press, start=0,
-                                     success=self.observer.done if self.profile.done_template else None)
+                                     success=self.observer.done if self.profile.done_template else None, smooth=self.smooth)
             self.shelters = ShelterMemory(self.route, self.observer, self.log) if self.hiding else None
             self.hide_nodes = set()
             self.mission_key = None
@@ -360,7 +406,7 @@ class Session:
                     self.hands.release()
                     self.finished = self.hiding.failure
                     return False
-                return self._dispatch(command)
+                return self._dispatch(command, route_follower=f if self.smooth else None)
         if self._waits(f, now):
             self.walking = False
             return self._dispatch(Command())
@@ -372,6 +418,8 @@ class Session:
             return self._dispatch(Command(frozenset({"s" if self.patrol.backing else self.patrol.side})))
         recovery = f.recovery
         prior_fix = f.fix
+        if self.smooth:
+            f.smooth_suspended = bool(self.alarm and self.alarm.target is not None)
         command = f.step(small(image), now)
         self._log_recovery_candidates(f)
         if (self.hiding and self.state.reflex and self.state.reflex.playing
@@ -427,7 +475,7 @@ class Session:
                 if f.done and unresolved:
                     self.finished = f"остались непроверенные действия: {unresolved}"
                 return False
-        return self._dispatch(command)
+        return self._dispatch(command, route_follower=f if self.smooth else None)
 
     def _log_recovery_candidates(self, f):
         for event in f.search_events:
@@ -870,6 +918,7 @@ def main():
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--alarm-hide", action="store_true", help="FNAF offline: переждать тревогу охранника в ближайшем укрытии")
     a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
+    a.add_argument("--smooth", action="store_true", help="плавный поворот по маршруту, только обычный ход")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--guard-avoid", action="store_true", help="уходить в сторону от патруля FNAF")
     a.add_argument("--guard-timeout", type=float, default=.6, help="максимум секунд на шаг в сторону")
@@ -888,6 +937,8 @@ def main():
         a.error("--guard-timeout: от 0 до 1 секунды, не включая 0")
     if a.cv_threads:
         cv2.setNumThreads(a.cv_threads)
+    if a.smooth and (not a.route or a.turn_test):
+        a.error("--smooth требует --route")
     if a.alarm_hide and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
         a.error("--alarm-hide требует --game fnaf --offline --route")
     if a.audio_alert and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
@@ -931,11 +982,18 @@ def main():
         writer.log(line)
 
     deadline = None
+    stop_latched = False
+    def stopped():
+        nonlocal stop_latched
+        # F9 pressed during a fragment must also stop the outer loop, even if
+        # GetAsyncKeyState's edge bit was consumed by allowed().
+        stop_latched = stop_latched or pressed(0x78)
+        return stop_latched
     backend = WindowsInput(window) if a.control else NoInput()
     if recorder:
         backend = RecordedInput(backend, recorder, a.control)
     hands = Hands(backend,
-                  lambda: window.focused() and time.monotonic() < deadline, scale)
+                  lambda: window.focused() and time.monotonic() < deadline and (not a.smooth or not stopped()), scale)
     print("УПРАВЛЕНИЕ: ввод будет отправляться" if a.control else "НАБЛЮДЕНИЕ: ввода нет")
     print("Перейдите в окно игры. F8: старт и пауза, F9: выход.")
     pressed(0x77), pressed(0x78)     # сбросить старые нажатия
@@ -944,9 +1002,11 @@ def main():
     saving = False
     writer = None if recorder else RunWriter(path)
     profiles = []
+    motion = MotionStats()
     def new_session(history=None):
+        motion.reset_tick()
         current = Session(profile, window, hands, log, a.objective, writer, guide, route, a.offline, history, recorder,
-                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide)
+                          audio_alert=a.audio_alert, alarm_hide=a.alarm_hide, smooth=a.smooth, motion_stats=motion)
         current.cadence = Cadence(a.eyes_hz)
         if a.guard_avoid:
             current.patrol = Patrol(a.guard_timeout)
@@ -971,7 +1031,7 @@ def main():
             if a.audio_cue or a.audio_alert:
                 session.start_audio()
             log("start", objective=a.objective)
-        while not pressed(0x78):
+        while not stopped():
             start = time.monotonic()
             if deadline and start >= deadline:
                 print("Время вышло.")
@@ -1029,6 +1089,7 @@ def main():
                 if not profile.pause_template or not eyes.paused(window.grab()):
                     drive.run("esc:0.08")
         finally:
+            log("motion_summary", smooth=a.smooth, **motion.report())
             if recorder:                 # после паузы: пока пишем на диск, игра не должна идти
                 drained = recorder.close()
                 print("Запись завершена:", drained, "пропуски:", dict(recorder.drops), "ошибки:", list(recorder.errors))

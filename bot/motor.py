@@ -14,6 +14,7 @@ class Command:
     hold: frozenset = frozenset()
     tap: str | None = None
     turn: float = 0.0      # градусы, плюс вправо
+    smooth: bool = False   # обычный поворот по маршруту; не побег/поиск/кнопка
 
 
 class Motor:
