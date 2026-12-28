@@ -61,9 +61,11 @@ class Loopback:
         call(client, 10)
         stack.callback(call, client, 11)
         self.client, self.capture = client, capture
+        self.discontinuous = False
 
     def read(self):
         parts, size = [], C.c_uint()
+        self.discontinuous = False
         ref = lambda x: C.c_void_p(C.addressof(x))
         for _ in range(128):  # даже при непрерывном выводе вернуться к проверке остановки
             call(self.capture, 5, ref(size))
@@ -73,6 +75,10 @@ class Loopback:
             call(self.capture, 3, ref(data), ref(frames), ref(flags), C.c_void_p(), C.c_void_p())
             n = frames.value
             try:
+                if flags.value & 1:                       # WASAPI DATA_DISCONTINUITY
+                    # Отдаём только непрерывный хвост: спектральное окно не пересечёт разрыв.
+                    self.discontinuous = True
+                    parts.clear()
                 if flags.value & 2:                       # тишина
                     parts.append(np.zeros(n, np.float32))
                 else:

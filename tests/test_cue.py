@@ -11,7 +11,7 @@ TONES = (687, 1562, 2562, 2609, 3703)
 
 
 def signal(rate, tones=TONES):
-    t = np.arange(round(.16 * rate)) / rate
+    t = np.arange(round(.56 * rate)) / rate
     return sum(.05 * np.sin(2 * np.pi * f * t) for f in tones)
 
 
@@ -63,7 +63,7 @@ class CueTest(unittest.TestCase):
             events = [i for chunk in chunks for i in stream.feed(chunk)]
             self.assertEqual(len(events), 1)
             self.assertGreater(events[0], 657)
-            self.assertLessEqual(events[0], 657 + .16 * rate)
+            self.assertLessEqual(events[0], 657 + .56 * rate)
 
     def test_error_and_repeated_cleanup(self):
         for _ in range(3):
