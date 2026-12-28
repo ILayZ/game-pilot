@@ -74,7 +74,7 @@ class DetectorFeed:
         return True
 
 
-def replay(frames):
+def replay(frames, patrol=None):
     image = np.full((720, 1152, 3), 80, np.uint8)
     window = SimpleNamespace(grab=lambda: image, front=True)
     window.focused = lambda: window.front
@@ -82,11 +82,13 @@ def replay(frames):
     hands = Hands(sink, window.focused, 10.75)
     route = SimpleNamespace(nodes=[Node(frozenset({"w"}), 0) for _ in range(50)],
                             now=(None, True), drift=lambda _: None,
+                            matcher=SimpleNamespace(pairs=lambda *_: None),
                             locate=lambda *_: Fix(0, 40, 0, 1))
     events, trace = [], []
     profile = replace(load("fnaf"), enemies_model=None)
     session = play.Session(profile, window, hands, lambda event, **kw: events.append(event),
                            route=route, offline=True)
+    session.patrol = patrol
     session.eyes = feed = DetectorFeed()
     down = set()
     try:
