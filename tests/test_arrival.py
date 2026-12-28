@@ -53,6 +53,31 @@ class ArrivalTest(unittest.TestCase):
         self.assertEqual(end["unresolved"], [36])
         self.assertFalse(end["done"])
 
+    def test_one_wrong_match_shortly_before_the_end(self):
+        """Ошиблись за несколько узлов до финиша: дойти до него по памяти тоже нельзя."""
+        for node in range(120, 134):
+            with self.subTest(node=node):
+                self.f = Follower(self.s.follower.route, start=0)
+                self.f.place, self.f.search = 118.9, 1
+                self.match = Fix(node, 31, 0, 1)
+                self.f.step(self.gray, 0.)
+                self.match = None
+                for i in range(1, 200):
+                    self.f.step(self.gray, .2*i)
+                    if self.f.done or self.f.lost:
+                        break
+                self.assertFalse(self.f.done)
+
+    def test_second_view_may_match_the_next_node(self):
+        """На настоящих кадрах после поворота на 6° в 3 случаях из 42 узнаётся соседний узел."""
+        self.match = Fix(130, 31, 6, 1)
+        self.f.step(self.gray, 0)
+        self.f.step(self.gray, .2)
+        self.match = Fix(131, 28, 0, 1)
+        self.f.step(self.gray, .6)
+        self.assertEqual(self.f.search, 0)
+        self.assertEqual(self.f.place, 131)
+
     def test_sparse_walk_to_end(self):
         self.f.search, self.f.place = 0, 129.
         self.match = Fix(129, 25, 0, 1)

@@ -31,7 +31,7 @@ class ResumeTest(unittest.TestCase):
     def test_search_does_not_confirm_a_skipped_key(self):
         r = route()
         f = Follower(r)
-        r.locate.return_value = SimpleNamespace(node=30, error=0)
+        r.locate.return_value = SimpleNamespace(node=25, error=0)
         f.step(GRAY, 0)
         self.assertEqual(f.next_tap(), 35)
         self.assertEqual(f.history.skipped, {5})

@@ -310,13 +310,14 @@ class InteractionHistory:
 
 
 END_TURN = 6.0  # градусы для проверки финиша с другого ракурса
+END_NODES = round(SEARCH_AFTER / STEP) + 2      # столько узлов до финиша бот проходит по памяти, ни разу не узнав места
 
 
 class Follower:
     """step(кадр, время) -> Command. done: дошли, lost: место не узнаём."""
     def __init__(self, route, press=None, start=None, history=None, success=None, initial_fix=None):
         if initial_fix:
-            start = initial_fix.node if initial_fix.node < len(route.nodes) - 3 else None
+            start = initial_fix.node if initial_fix.node < len(route.nodes) - END_NODES else None
         self.route, self.press = route, press or {}
         self.success = success     # кадр -> видно ли, что нажатие сработало. None: игра этого не показывает
         self.check, self.failure = None, None     # (узел, до какого времени ждём ответа); почему дальше нельзя
@@ -760,15 +761,15 @@ class Follower:
             span = self.span * (3 if self.search > 1 + 360 // SEARCH_STEP else 1)     # полный круг не помог: мы дальше, чем думали
             self.fix = fix = self.route.locate(
                 gray, self.place, span, span if self.span > SEARCH_SPAN else min(span, self.next_tap() - int(self.place)))
-        # На последних трёх узлах одного узнавания хватает, чтобы за такт
-        # оказаться на финише. Проверяем до изменения места и истории кнопок.
+        # Отсюда до финиша можно дойти по памяти раньше, чем заметим ошибку, поэтому
+        # одного узнавания мало. Проверяем до изменения места и истории кнопок.
         first, self.end_view = self.end_view, None
-        if fix and fix.node >= len(self.route.nodes) - 3:
+        if fix and fix.node >= len(self.route.nodes) - END_NODES:
             if first is None:
                 self.end_view = fix
                 self.left = END_TURN
                 return Command()
-            if fix.node != first.node or abs(first.error - fix.error - END_TURN) > 4:
+            if abs(fix.node - first.node) > 1 or abs(first.error - fix.error - END_TURN) > 4:
                 fix = None  # прежний кадр или другое место: тратим обычный шаг поиска
         if fix:
             self.arrival = fix
