@@ -27,7 +27,7 @@ def session_for(rec):
     session = play.Session(replace(load("fnaf"), enemies_model=None), window, hands,
                            lambda *a, **kw: None, route=route, offline=True, recorder=rec)
     session.eyes = feed = DetectorFeed()
-    feed.show = lambda image, t: setattr(feed, "seen", (t, enemy("guard")))
+    feed.show = lambda image, t: setattr(feed, "seen", (t, enemy("guard", 32)))
     return session
 
 
