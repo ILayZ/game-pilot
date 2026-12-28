@@ -168,3 +168,21 @@ class AlarmIntegration(unittest.TestCase):
         self.assertEqual(f.history.pending, {20})
         self.assertEqual(f.history.tries, {20: 1})
         self.assertEqual(f.check, (20, 12.))
+
+    def test_flag_disabled_real_route_trace(self):
+        # The opt-in implementation must not change ordinary inputs on a
+        # route with fresh strong fixes, including on guard frames.
+        from types import SimpleNamespace
+        traces = []
+        del self.f.step
+        f = self.f
+        f.route.drift = lambda *_: None
+        f.route.now = (None, True)
+        f.route.matcher = SimpleNamespace(prompted=lambda *_: False)
+        f.route.locate = lambda *_: Fix(int(f.place), 35, 0, 1)
+        self.session.alarm = None
+        for t in (10., 10.2, 10.4, 10.6):
+            keys = self.tick(t, hide=True, enemies=enemy("guard", height=.95))[1]
+            traces.append(keys)
+        self.assertTrue(all(k == {"w", "shift"} for k in traces))
+        self.assertFalse(f.fleeing or self.session.hiding.active)
