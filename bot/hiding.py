@@ -8,7 +8,6 @@ from pathlib import Path
 
 from .motor import Command
 from .route import SHARP, TURN_SPEED
-from .enemies import CHASE_SURE
 from .policy import HIDE_AT_LEAST
 
 PROMPT_STABLE = .15
@@ -374,8 +373,7 @@ class GuardAlarm:
         if at <= self.last:
             return
         self.last = at
-        guard = next((e for e in enemies if e.name == "guard" and e.sure >= CHASE_SURE
-                      and e.height >= .9 and abs(e.angle) <= 15), None)
+        guard = next((e for e in enemies if e.name == "guard" and e.height >= .9 and abs(e.angle) <= 15), None)
         if guard is None:
             self.first, self.latched = None, False
             return
