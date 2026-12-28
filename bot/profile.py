@@ -42,6 +42,8 @@ class Profile:
     chasers: tuple = ()                     # от кого убегать, если стоит впереди
     required_argument: str | None = None    # без этого параметра запуска игры бот не работает
     tested: bool = False                    # проверен ли профиль вживую
+    watch_camera_tab: tuple[float, float] | None = None  # доли клиентской области, вкладка камер
+    shelter_cameras: tuple[tuple[float, float], ...] = ()  # до трёх точек на мини-карте
 
 
 def names():

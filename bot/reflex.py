@@ -12,6 +12,16 @@ STILL_GAP = 0.3                  # с: между сравниваемыми к�
 STUCK_AFTER = 1.2                # с: идём вперёд, а картинка стоит
 
 
+def watch_open(image, menu_bar):
+    """The specific Fazwatch band, not generic absence of gameplay."""
+    if menu_bar is None:
+        return False
+    if (image.shape[1], image.shape[0]) != SIZE:
+        image = cv2.resize(image, SIZE, interpolation=cv2.INTER_AREA)
+    bar = image[4:14, 200:900].reshape(-1, 3).mean(0)
+    return bool((np.abs(bar - menu_bar) < 8).all())
+
+
 def playing(image, menu_bar=None) -> bool:
     """False для камер и карты, помех, чёрного экрана и советов. Меню паузы так не распознаётся."""
     small = cv2.resize(image, (144, 90), interpolation=cv2.INTER_AREA).astype(np.int16)
