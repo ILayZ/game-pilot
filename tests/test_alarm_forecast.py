@@ -50,3 +50,35 @@ class ForecastTest(unittest.TestCase):
         for result in evaluate(runs, 12).values():
             self.assertEqual(result["status"], "ok")
             self.assertEqual(result["baseline_brier"], result["brier"])
+
+    def test_short_followup_cannot_establish_twenty_second_risk(self):
+        runs = [run(i, bool(i % 2), i % 20 < 2, 15) for i in range(200)]
+        result = evaluate(runs, 100)[20]
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertTrue(all(g["probability"] is None for g in result["groups"]))
+
+    def test_independent_censoring(self):
+        import random
+        rng = random.Random(37)
+        runs = []
+        for i in range(3000):
+            limit = rng.uniform(5, 25) if i % 2 else 60
+            event = rng.expovariate(1 / 120)
+            runs.append(run(i, bool(i % 2), event <= limit, min(event, limit)))
+        result = evaluate(runs, 1500)[20]
+        group = next(g for g in result["groups"] if g["window"] == "0-20")
+        self.assertEqual(group["status"], "ok")
+        for field in ("probability", "observed", "baseline"):
+            self.assertAlmostEqual(group[field], .154, delta=.06)
+        self.assertAlmostEqual(result["brier"], .13, delta=.05)
+
+    def test_training_only_and_unknown_position(self):
+        runs = [run(i, i < 5, end=25) for i in range(15)]
+        lost = run(15, True, True, 10)
+        lost[0]["confirmed"] = False
+        report = evaluate(runs + [lost], 10)[5]
+        group = next(g for g in report["groups"] if g["window"] == "0-20")
+        self.assertEqual(group["status"], "insufficient_data")
+        self.assertEqual(group["test_attempts"], 0)
+        self.assertEqual(report["excluded_unknown"][0]["seconds"], 10)
+        self.assertEqual(report["excluded_unknown"][0]["captures"], 1)
