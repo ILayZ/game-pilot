@@ -143,3 +143,22 @@ class SearchTest(unittest.TestCase):
                 if case == "dark":
                     f.step(frame, 7.2)
                     self.assertEqual((f.place, f.search), (273, 4))
+
+    def test_strong_pair_keeps_full_retreat_and_original_corridor(self):
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                self.setUp()
+                f = self.f
+                f.route.matcher.pairs = lambda *_: None
+                self.propose()
+                self.locate.return_value = Fix(283, 24, -PROBE_TURN, 1)
+                f.step(self.b, .6)
+                self.locate.return_value = Fix(284, 40, 0, 1) if confirmed else None
+                for t in (.9, 1.2, 1.5):
+                    f.step(self.a, t)
+                before = f.place
+                f.flee(1.5)
+                commands = [f.step(np.roll(self.b, i * 7, axis=1), 1.5 + i * .1) for i in range(1, 45)]
+                self.assertGreaterEqual(sum("w" in c.hold for c in commands), 38)
+                self.assertLess(f.place, before - 15)
+                self.assertLessEqual(f.recovery.low, 273)
