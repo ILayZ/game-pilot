@@ -1,0 +1,251 @@
+"""GP-38 shadow policy regressions -- invented graph, clocks and forecast only."""
+from dataclasses import replace
+import io
+import json
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+
+from bot.graph_playback import plan, GraphRun, MAX_REPLANS, WAIT_LIMIT
+from bot.route_graph import Anchor, Confirmation, Edge, RouteGraph
+
+
+def graph():
+    ids = ("start", "risky", "safe", "junction", "gate", "exit", "near", "far")
+    anchors = {a: Anchor(a, a in ("near", "far")) for a in ids}
+
+    def edge(id, source, target, seconds, *, mode="travel", requires=(), goal=None):
+        return Edge(id, source, target, id, seconds, 0., 1., requires, mode,
+                    Confirmation(goal, 2) if goal else None, 12)
+
+    edges = [edge("a-main", "start", "risky", 5),
+             edge("b-detour", "start", "safe", 5),
+             edge("risky-next", "risky", "junction", 5),
+             edge("safe-next", "safe", "junction", 8),
+             edge("goal", "junction", "gate", 1, goal="b1"),
+             edge("skip", "junction", "exit", .1),
+             edge("finish", "gate", "exit", 2, requires=("b1",)),
+             edge("near-escape", "start", "near", 1, mode="escape"),
+             edge("far-escape", "start", "far", 3, mode="escape"),
+             edge("near-return", "near", "start", 1),
+             edge("far-return", "far", "start", 1)]
+    return RouteGraph(None, "start", "exit", ("b1",), anchors,
+                      {e.id: e for e in edges})
+
+
+SECTIONS = {a: i for i, a in enumerate(graph().anchors)}
+
+
+def table():
+    # Deliberately differing invented risks, not model estimates of this graph.
+    return {h: {"groups": [
+        {"version": "fixture-v1", "section": section, "manual": False,
+         "mode": mode, "window": window, "status": "ok",
+         "probability": .9 if section == SECTIONS["risky"] else .1,
+         "baseline": .2, "train_attempts": 15, "train_censored": 0}
+        for section in SECTIONS.values()
+        for mode in ("normal", "escape")
+        for window in ("0-20", "20-35", "background")
+    ]} for h in (5, 10, 20)}
+
+
+class ShadowTests(unittest.TestCase):
+    def setUp(self):
+        from bot import safe_path
+        self.sp = safe_path
+        self.graph = graph()
+        self.events = []
+        self.table = table()
+        self.snap = safe_path.Snapshot(
+            attempt="new-attempt", opportunity="junction-1",
+            now=100., position_at=99.9, anchor="start",
+            observed_section=SECTIONS["start"], version="fixture-v1",
+            manual=False, mode="normal", last_alarm_at=90.,
+            confirmed_shelters=frozenset({"near", "far"}))
+
+    def observer(self, evaluation=None, **metadata):
+        metadata = {"frozen_at": 80., "source_attempts": ("train", "calibration"),
+                    **metadata}
+        return self.sp.ShadowObserver(self.graph, SECTIONS,
+            self.sp.FrozenForecast(self.table if evaluation is None else evaluation, **metadata),
+            log=lambda k, **d: self.events.append((k, d)))
+
+    def test_two_paths_and_required_press_baseline_exact(self):
+        observer = self.observer()
+        d = observer.observe(self.snap)
+        expected = [e.id for e in plan(self.graph, "start", (), {}, 100., {})]
+        self.assertEqual(d["baseline_path"], expected)
+        self.assertEqual(expected, ["a-main", "risky-next", "goal", "finish"])
+        self.assertEqual(d["shadow_path"], ["b-detour", "safe-next", "goal", "finish"])
+        self.assertEqual(d["status"], "scored")
+        self.assertEqual(d["reason"], "lower_hazard")
+        self.assertEqual(d["alternatives"][0]["planned_goals"], ["b1"])
+        self.assertTrue(all("skip" not in p["path"] for p in d["alternatives"]))
+        self.assertEqual(self.events[-1], ("graph_shadow", d))
+        summary = observer.report()
+        self.assertEqual(summary["opportunities"], 1)
+        self.assertEqual(summary["scored"], 1)
+        self.assertEqual(summary["paired"], 1)
+        self.assertAlmostEqual(summary["mean_hazard_delta"], -.8)
+        self.assertEqual(summary["mean_seconds_delta"], 3.)
+        self.assertEqual(summary["proposed_deviations"], 1)
+
+    def test_incomplete_support_never_treated_as_low_risk(self):
+        for kind in ("missing", "insufficient_data", "nan", "bool", "duplicate"):
+            with self.subTest(kind=kind):
+                data = table()
+                groups = data[5]["groups"]
+                entry = next(g for g in groups if g["section"] == SECTIONS["risky"]
+                             and g["mode"] == "normal" and g["window"] == "0-20")
+                if kind == "missing":
+                    groups.remove(entry)
+                elif kind == "insufficient_data":
+                    entry.update(status=kind, probability=None, baseline=None)
+                elif kind == "nan":
+                    entry["probability"] = float("nan")
+                elif kind == "bool":
+                    entry["probability"] = True
+                else:
+                    groups.append(dict(entry))
+                d = self.observer(data).observe(self.snap)
+                self.assertEqual(d["status"], "fallback")
+                self.assertEqual(d["shadow_path"], d["baseline_path"])
+                self.assertTrue(d["reason"].startswith("forecast_"))
+                self.assertIsNone(d["hazard_delta"])
+
+    def test_mismatched_metadata_and_future_evidence(self):
+        for s in (replace(self.snap, version="other"),
+                  replace(self.snap, manual=True),
+                  replace(self.snap, last_alarm_at=101.),
+                  replace(self.snap, alarm_known=False)):
+            with self.subTest(s=s):
+                d = self.observer().observe(s)
+                self.assertEqual(d["status"], "fallback")
+        for metadata in ({"frozen_at": 101.}, {"source_attempts": ("new-attempt",)}):
+            d = self.observer(**metadata).observe(self.snap)
+            self.assertEqual(d["status"], "fallback")
+            self.assertEqual(d["reason"], "forecast_not_historical")
+
+    def test_unknown_stale_mismatched_position(self):
+        for s in (replace(self.snap, position_at=None),
+                  replace(self.snap, position_at=98.),
+                  replace(self.snap, position_at=101.),
+                  replace(self.snap, observed_section=None),
+                  replace(self.snap, observed_section=SECTIONS["safe"])):
+            with self.subTest(s=s):
+                d = self.observer().observe(s)
+                self.assertEqual(d["status"], "fallback")
+                self.assertIsNone(d["shadow_path"])
+                self.assertEqual(d["reason"], "unknown_or_stale_position")
+
+    def test_unavailable_shelter_and_exhausted_return_are_excluded(self):
+        s = replace(self.snap, escape=True, mode="escape",
+                    visits={"near-return": 2})
+        d = self.observer().observe(s)
+        self.assertEqual(d["baseline_path"], ["near-escape"])
+        self.assertEqual(d["shadow_path"], ["far-escape"])
+        self.assertEqual(d["reason"], "baseline_shelter_rejected")
+        self.assertIsNone(d["hazard_delta"])  # no comparable safe baseline
+        self.assertTrue(any(a["reason"] == "shelter_no_exit"
+                            for a in d["alternatives"]))
+        s = replace(s, visits={}, confirmed_shelters=frozenset({"far"}))
+        d = self.observer().observe(s)
+        self.assertEqual(d["shadow_path"], ["far-escape"])
+        self.assertTrue(any(a["reason"] == "shelter_unconfirmed"
+                            for a in d["alternatives"]))
+        s = replace(s, confirmed_shelters=frozenset())
+        d = self.observer().observe(s)
+        self.assertEqual(d["status"], "fallback")
+        self.assertEqual(d["reason"], "no_eligible_alternative")
+
+    def test_chase_active_interaction_wait_and_replan_guards(self):
+        for s, reason in [
+            (replace(self.snap, chase=True), "chase_active"),
+            (replace(self.snap, interaction_pending=True), "interaction_pending"),
+            (replace(self.snap, in_transition=True), "in_transition"),
+            (replace(self.snap, wait_since=100.-WAIT_LIMIT), "wait_limit"),
+            (replace(self.snap, replans=MAX_REPLANS), "switch_limit")]:
+            with self.subTest(reason=reason):
+                d = self.observer().observe(s)
+                self.assertEqual(d["status"], "fallback")
+                self.assertEqual(d["reason"], reason)
+                self.assertIsNone(d["shadow_path"])  # no new action
+
+    def test_no_alternative_and_switch_budget_per_attempt(self):
+        observer = self.observer()
+        for i in range(MAX_REPLANS):
+            d = observer.observe(replace(self.snap, opportunity=str(i)))
+            self.assertEqual(d["status"], "scored")
+        d = observer.observe(replace(self.snap, opportunity="next"))
+        self.assertEqual(d["status"], "fallback")
+        self.assertEqual(d["reason"], "switch_limit")
+        self.assertEqual(d["shadow_path"], d["baseline_path"])
+        # New attempt has a separate proposed-deviation budget.
+        d = observer.observe(replace(self.snap, attempt="newer", opportunity="0"))
+        self.assertEqual(d["status"], "scored")
+        blocked = replace(self.snap, blocked={"a-main": 101., "b-detour": 101.})
+        d = self.observer().observe(blocked)
+        self.assertEqual(d["reason"], "no_baseline_path")
+        self.assertIsNone(d["shadow_path"])
+        only = replace(self.snap, blocked={"b-detour": 101.})
+        d = self.observer().observe(only)
+        self.assertEqual(d["reason"], "no_alternative")
+        self.assertEqual(d["shadow_path"], d["baseline_path"])
+
+    def test_duplicate_opportunity_counts_once(self):
+        observer = self.observer()
+        a = observer.observe(self.snap)
+        b = observer.observe(self.snap)
+        self.assertEqual(a, b)
+        self.assertEqual(observer.report()["opportunities"], 1)
+        self.assertEqual(len(self.events), 1)
+
+    def test_coverage_denominator_and_no_heldout_data_reads(self):
+        data = table()
+        for rows in data.values():
+            for g in rows["groups"]:
+                g["observed"] = 1.0  # must never be used for path scoring
+                g["test_attempts"] = 0
+        observer = self.observer(data)
+        a = observer.observe(self.snap)
+        self.assertEqual(a["shadow_path"], ["b-detour", "safe-next", "goal", "finish"])
+        observer.observe(replace(self.snap, opportunity="unknown", position_at=None))
+        observer.observe(replace(self.snap, opportunity="support", version="other"))
+        observer.observe(replace(self.snap, opportunity="chase", chase=True))
+        report = observer.report()
+        self.assertEqual(report["opportunities"], 4)
+        self.assertEqual(report["scored"], 1)
+        self.assertEqual(report["fallbacks"], 3)
+        self.assertEqual(report["paired"], 1)
+        self.assertEqual(report["coverage"], .25)
+        self.assertEqual(report["fallback_reasons"]["unknown_or_stale_position"], 1)
+        self.assertEqual(report["fallback_reasons"]["forecast_missing_group"], 1)
+        self.assertEqual(report["fallback_reasons"]["chase_active"], 1)
+
+    def test_unsupported_long_edge_and_boundary_windows(self):
+        edge = self.graph.edges["risky-next"]
+        edges = dict(self.graph.edges)
+        edges[edge.id] = replace(edge, seconds=21.)
+        self.graph = RouteGraph(None, self.graph.start, self.graph.finish,
+                                self.graph.required_goals, dict(self.graph.anchors), edges)
+        d = self.observer().observe(self.snap)
+        self.assertEqual(d["reason"], "forecast_horizon_unavailable")
+        self.assertEqual(d["status"], "fallback")
+        self.assertEqual(self.sp.alarm_window(20., 0.), "20-35")
+        self.assertEqual(self.sp.alarm_window(35., 0.), "background")
+        self.assertEqual(self.sp.alarm_window(19.999, 0.), "0-20")
+        self.assertEqual(self.sp.alarm_window(0., 0.), "0-20")
+        self.assertEqual(self.sp.alarm_window(100., None), "background")
+
+    def test_demo_entrypoint_runs_no_game_and_json(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.sp.main(["--demo"])
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["kind"], "synthetic_shadow_demo")
+        self.assertEqual(len(doc["decisions"]), doc["summary"]["opportunities"])
+        self.assertGreaterEqual(doc["summary"]["opportunities"], 6)
+        self.assertGreater(doc["summary"]["fallbacks"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
