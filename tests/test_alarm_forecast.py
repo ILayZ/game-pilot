@@ -82,3 +82,18 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(group["test_attempts"], 0)
         self.assertEqual(report["excluded_unknown"][0]["seconds"], 10)
         self.assertEqual(report["excluded_unknown"][0]["captures"], 1)
+
+    def test_all_captured_before_horizon(self):
+        runs = [run(i, bool(i % 2), True, 12) for i in range(24)]
+        result = evaluate(runs, 12)[20]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["brier"], 0)
+
+    def test_rare_censoring_and_few_survivors(self):
+        runs = [run(i, bool(i % 2), i % 40 >= 4,
+                    20 if i % 40 < 2 else 12) for i in range(80)]
+        group = next(g for g in evaluate(runs, 40)[20]["groups"]
+                     if g["window"] == "0-20")
+        self.assertEqual(group["status"], "ok")
+        self.assertGreater(group["probability"], .85)
+        self.assertLess(group["probability"], 1)
