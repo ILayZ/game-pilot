@@ -59,7 +59,7 @@ class ShadowTests(unittest.TestCase):
             attempt="new-attempt", opportunity="junction-1",
             now=100., position_at=99.9, anchor="start",
             observed_section=SECTIONS["start"], version="fixture-v1",
-            manual=False, mode="normal", last_alarm_at=90.,
+            manual=False, mode="normal", last_alarm_at=90., position_confirmed=True,
             confirmed_shelters=frozenset({"near", "far"}))
 
     def observer(self, evaluation=None, **metadata):
@@ -126,7 +126,8 @@ class ShadowTests(unittest.TestCase):
             self.assertEqual(d["reason"], "forecast_not_historical")
 
     def test_unknown_stale_mismatched_position(self):
-        for s in (replace(self.snap, position_at=None),
+        for s in (replace(self.snap, position_confirmed=False),
+                  replace(self.snap, position_at=None),
                   replace(self.snap, position_at=98.),
                   replace(self.snap, position_at=101.),
                   replace(self.snap, observed_section=None),
@@ -235,6 +236,53 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(self.sp.alarm_window(19.999, 0.), "0-20")
         self.assertEqual(self.sp.alarm_window(0., 0.), "0-20")
         self.assertEqual(self.sp.alarm_window(100., None), "background")
+
+    def test_comparison_does_not_change_controller_or_inputs(self):
+        from bot.graph_playback import GraphRoutes
+        from tests.test_graph_playback import FakeRoute
+        routes = GraphRoutes(self.graph, {e.id: FakeRoute(e.source, e.target)
+                                           for e in self.graph.edges.values()})
+        before_events, after_events = [], []
+        before = GraphRun(routes, lambda k, **d: before_events.append((k, d)))
+        self.assertEqual(before.next_edge("start", 100.).id, "a-main")
+        blocked, visits = {"b-detour": 101.}, {}
+        untouched = (dict(blocked), dict(visits), dict(self.graph.edges))
+        self.observer().observe(replace(self.snap, blocked=blocked, visits=visits))
+        self.assertEqual((blocked, visits, dict(self.graph.edges)), untouched)
+        after = GraphRun(routes, lambda k, **d: after_events.append((k, d)))
+        self.assertEqual(after.next_edge("start", 100.).id, "a-main")
+        self.assertEqual(before_events, after_events)
+
+    def test_candidate_limit_fails_closed(self):
+        from unittest.mock import patch
+        with patch.object(self.sp, "MAX_CANDIDATES", 1):
+            d = self.observer().observe(self.snap)
+        self.assertEqual(d["reason"], "search_limit")
+        self.assertEqual(d["shadow_path"], d["baseline_path"])
+        self.assertEqual(d["status"], "fallback")
+
+    def test_frozen_table_and_observed_report_are_immutable(self):
+        observer = self.observer()
+        for h in self.table:
+            for g in self.table[h]["groups"]:
+                g["status"] = "insufficient_data"
+        d = observer.observe(self.snap)
+        self.assertEqual(d["reason"], "lower_hazard")
+        d["shadow_path"].clear()
+        self.assertEqual(observer.observe(self.snap)["shadow_path"][0], "b-detour")
+
+    def test_exact_frozen_contract_json_horizons_and_windows(self):
+        data = {str(h): rows for h, rows in table().items()}
+        observer = self.observer(data)
+        d = observer.observe(self.snap)
+        safe = next(a for a in d["alternatives"] if a["path"] == d["shadow_path"])
+        self.assertEqual([(i["horizon"], i["window"], i["hypothetical"])
+                          for i in safe["estimate_inputs"]],
+                         [(5, "0-20", False), (10, "0-20", True),
+                          (5, "20-35", True), (5, "20-35", True)])
+        self.assertEqual(safe["estimate_inputs"][1]["baseline"], .2)
+        self.assertEqual(safe["estimate_inputs"][1]["train_attempts"], 15)
+        self.assertEqual(safe["estimate_inputs"][1]["train_censored"], 0)
 
     def test_demo_entrypoint_runs_no_game_and_json(self):
         out = io.StringIO()
