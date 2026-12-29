@@ -1000,6 +1000,11 @@ def turn_test(hands):
         time.sleep(TICK)
 
 
+def smooth_mode(choice, route, turn_test=False):
+    """Плавная ходьба включена по умолчанию, если есть маршрут."""
+    return bool(route and not turn_test) if choice is None else choice
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--game", default="fnaf", choices=names())
@@ -1012,7 +1017,7 @@ def main():
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--alarm-hide", action="store_true", help="FNAF offline: переждать тревогу охранника в ближайшем укрытии")
     a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
-    a.add_argument("--smooth", action="store_true", help="плавный поворот по маршруту, только обычный ход")
+    a.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=None, help="плавная ходьба по маршруту; включена сама, --no-smooth возвращает прежнюю")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--shelter-cameras", action="store_true", help="FNAF offline: смотреть камеры из укрытия")
     a.add_argument("--guard-avoid", action="store_true", help="уходить в сторону от патруля FNAF")
@@ -1025,7 +1030,8 @@ def main():
     a.add_argument("--minutes", type=float, default=4.0)
     a.add_argument("--series-stop-file", type=Path, help=argparse.SUPPRESS)
     a.add_argument("--series-log", type=Path, help=argparse.SUPPRESS)
-    a = a.parse_args()
+    parser = a
+    a = parser.parse_args()
     if a.series_stop_file or a.series_log:
         runs = (Path(__file__).resolve().parent/"runs").resolve()
         if not (a.series_stop_file and a.series_log and a.game=="fnaf"
@@ -1042,21 +1048,22 @@ def main():
     if a.now and not a.control:
         raise SystemExit("--now работает только вместе с --control")
     if not 0 < a.guard_timeout <= 1:
-        a.error("--guard-timeout: от 0 до 1 секунды, не включая 0")
+        parser.error("--guard-timeout: от 0 до 1 секунды, не включая 0")
     if a.cv_threads:
         cv2.setNumThreads(a.cv_threads)
     if a.smooth and (not a.route or a.turn_test):
-        a.error("--smooth требует --route")
+        parser.error("--smooth требует --route")
+    a.smooth = smooth_mode(a.smooth, a.route, a.turn_test)
     if a.alarm_hide and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
-        a.error("--alarm-hide требует --game fnaf --offline --route")
+        parser.error("--alarm-hide требует --game fnaf --offline --route")
     if a.audio_alert and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
-        a.error("--audio-alert требует --game fnaf --offline --route")
+        parser.error("--audio-alert требует --game fnaf --offline --route")
     if a.shelter_cameras and (a.game != "fnaf" or not a.offline or not a.route or a.turn_test):
-        a.error("--shelter-cameras требует --game fnaf --offline --route")
+        parser.error("--shelter-cameras требует --game fnaf --offline --route")
     if a.guard_avoid and a.game != "fnaf":
-        a.error("--guard-avoid доступен только для fnaf")
+        parser.error("--guard-avoid доступен только для fnaf")
     if a.audio_cue and a.game != "fnaf":
-        a.error("--audio-cue доступен только для fnaf")
+        parser.error("--audio-cue доступен только для fnaf")
     profile = load(a.game)
     guide = a.guide.read_text(encoding="utf-8") if a.guide else ""
     route = None
@@ -1064,14 +1071,14 @@ def main():
         matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)
         if (a.route / GRAPH_FILE).exists():
             if not a.offline or a.turn_test:
-                a.error("graph route requires --offline and cannot be used with --turn-test")
+                parser.error("graph route requires --offline and cannot be used with --turn-test")
             try:
                 graph = RouteGraph.load(a.route)
                 if graph.required_goals and not profile.done_template:
                     raise GraphError("graph goals require visual interaction confirmation")
                 route = GraphRoutes.load(graph, matcher)
             except GraphError as exc:
-                a.error(str(exc))
+                parser.error(str(exc))
         else:
             route = Route(a.route, matcher)
     scale = a.counts_per_degree or profile.counts_per_degree
