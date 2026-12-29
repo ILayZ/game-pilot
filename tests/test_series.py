@@ -173,7 +173,8 @@ class JournalTest(unittest.TestCase):
 
     def test_flag_parser_cannot_override_route_or_execution(self):
         self.assertEqual(series.arm_flags("--alarm-hide --smooth"),("--alarm-hide","--smooth"))
-        for bad in ("--route somewhere","--turn-test","--minutes 1","--control","--series-log x"):
+        self.assertEqual(series.arm_flags("--no-smooth"),("--no-smooth",))
+        for bad in ("--smooth --no-smooth","--route somewhere","--turn-test","--minutes 1","--control","--series-log x"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 series.arm_flags(bad)
 

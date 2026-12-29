@@ -18,7 +18,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 VALID = {"caught", "route_lost", "route_done", "time_limit", "stuck"}
 DISRUPTED = {"focus_lost", "f9", "reload_failed", "program_failed", "pause_failed", "interrupted"}
-BOOL_FLAGS = {"--alarm-hide", "--smooth", "--shelter-cameras", "--audio-alert",
+BOOL_FLAGS = {"--alarm-hide", "--smooth", "--no-smooth", "--shelter-cameras", "--audio-alert",
               "--audio-cue", "--guard-avoid", "--record-failures", "--profile-loop"}
 VALUE_FLAGS = {"--eyes-hz", "--guard-timeout", "--cv-threads"}
 
@@ -31,6 +31,8 @@ def arm_flags(text):
         if flag in seen or flag not in BOOL_FLAGS | VALUE_FLAGS:
             raise ValueError(f"Недопустимый/повторный параметр варианта: {flag}")
         seen.add(flag)
+        if {"--smooth", "--no-smooth"} <= seen:
+            raise ValueError("--smooth и --no-smooth вместе")
         i += 1
         if flag in VALUE_FLAGS:
             if i >= len(args):

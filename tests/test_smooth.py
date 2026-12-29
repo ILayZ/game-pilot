@@ -214,3 +214,20 @@ class SmoothDispatch(unittest.TestCase):
         hands.apply(Command(turn=130.2))
         self.assertEqual(backend.sent, [200, 60])
         self.assertAlmostEqual(hands.last_turn, 130.)
+
+
+class SmoothDefault(unittest.TestCase):
+    def test_on_with_a_route_unless_switched_off(self):
+        import play
+        self.assertIs(play.smooth_mode(None, "routes/x"), True)
+        self.assertIs(play.smooth_mode(None, None), False)
+        self.assertIs(play.smooth_mode(None, "routes/x", turn_test=True), False)
+        self.assertIs(play.smooth_mode(False, "routes/x"), False)
+        self.assertIs(play.smooth_mode(True, "routes/x"), True)
+
+    def test_wrong_flags_give_a_message_not_a_crash(self):
+        import contextlib, io, play
+        err = io.StringIO()
+        with mock.patch("sys.argv", ["play.py", "--smooth", "--offline"]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            play.main()
+        self.assertIn("--smooth требует --route", err.getvalue())
