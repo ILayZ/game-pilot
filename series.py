@@ -16,7 +16,8 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
-VALID = {"caught", "route_lost", "route_done", "time_limit", "stuck"}
+VALID = {"mission_completed", "interaction_failed", "hide_failed", "unresolved", "caught", "route_lost", "route_done", "time_limit", "stuck"}
+NOT_FOUND = "место на маршруте не найдено"      # play.py: дорогу не нашли ни разу, route_end при этом нет
 DISRUPTED = {"focus_lost", "f9", "reload_failed", "program_failed", "pause_failed", "interrupted"}
 BOOL_FLAGS = {"--alarm-hide", "--smooth", "--no-smooth", "--shelter-cameras", "--audio-alert",
               "--audio-cue", "--guard-avoid", "--record-failures", "--profile-loop"}
@@ -86,6 +87,9 @@ class AttemptResult:
     paused: bool = False
     reason: str | None = None
     breaker_ids: tuple | list = ()
+    last_place: float | None = None
+    last_confirmed_node: int | None = None
+    mission_completed: bool = False
 
     def __post_init__(self):
         if self.outcome not in VALID | DISRUPTED:
@@ -179,6 +183,7 @@ def summarize(rows):
             known=[getattr(r,name) for r in samples if getattr(r,name) is not None]
             return statistics.median(known) if known else None
         report[arm]=dict(n=len(samples),outcomes=dict(sorted(Counter(r.outcome for r in samples).items())),
+                         median_confirmed_node=median("last_confirmed_node"),
                          median_seconds=median("seconds"),median_furthest_node=median("furthest_node"),
                          median_breakers=median("breakers"),breaker_counts=[r.breakers for r in samples],
                          breaker_ids=dict(Counter(b for r in samples for b in set(r.breaker_ids))))
@@ -331,6 +336,8 @@ class JournalState:
 
 def classify(rows,rc,forced=None):
     """A valid outcome requires a complete, successful controlled play journal."""
+    if not all(isinstance(row, dict) for row in rows):
+        return AttemptResult("program_failed", reason="invalid_row")
     final=next((x for x in reversed(rows) if x.get("event")=="series_end"),None)
     start=next((x for x in rows if x.get("event")=="start"),None)
     pause=bool(final and final.get("paused") is True)
@@ -345,27 +352,53 @@ def classify(rows,rc,forced=None):
     if not pause:
         return AttemptResult("pause_failed",reason="pause_not_confirmed")
     end=next((x for x in reversed(rows) if x.get("event")=="route_end"),None)
+    events=[r.get("event") for r in rows]
+    if events.count("start")!=1 or events.count("series_end")!=1 or events.count("route_end")>1:
+        return AttemptResult("program_failed",paused=True,reason="ambiguous_journal")
+    mission=[r for r in rows if r.get("event")=="mission"]
+    if end and isinstance(end.get("mission"),dict):
+        mission.append(end["mission"])
+    completed=any(r.get("complete") is True for r in mission)
     if forced=="stuck":
         outcome="stuck"
+    elif end and end.get("over") is True:
+        outcome="caught"
+    elif completed:
+        outcome="mission_completed"
+    elif "interaction_failed" in events:
+        outcome="interaction_failed"
+    elif end and end.get("lost") is True:
+        outcome="route_lost"
+    elif end and end.get("unresolved"):
+        outcome="unresolved"
     elif end:
-        outcome="caught" if end.get("over") else "route_done" if end.get("done") else "route_lost"
+        if end.get("done") is not True:
+            return AttemptResult("program_failed",paused=True,reason="unknown_end")
+        outcome="route_done"
     elif final.get("reason")=="time_limit":
         outcome="time_limit"
-    elif final.get("reason")=="session_end" and final.get("finished"):
+    elif "hide_failed" in events:          # сбой укрытия закончил попытку, только если после него не играли дальше
+        outcome="hide_failed"
+    elif final.get("finished")==NOT_FOUND:
         outcome="route_lost"
     else:
         return AttemptResult("program_failed",paused=True,reason="unknown_end")
     def numbers(rows,name):
         return [r[name] for r in rows if type(r.get(name)) in (int,float) and math.isfinite(r[name])]
     nodes=numbers([r for r in rows if r.get("event") in ("follow","route_end")],"place")
-    mission_rows=[r for r in rows if r.get("event")=="mission"]+[
-        r.get("mission",{}) or {} for r in rows if r.get("event")=="route_end"]
+    mission_rows=mission
+    confirmed=[r["node"] for r in rows if r.get("event")=="interaction_confirmed"
+               and type(r.get("node")) is int and r["node"]>=0]
     breakers=numbers(mission_rows,"breakers")
-    ids=sorted({b for r in mission_rows for b in r.get("ids",[]) if b in ("breaker_1","breaker_2","breaker_3")})
-    finish=end["t"] if end and outcome!="stuck" else final.get("end_t",final["t"])
+    ids=sorted({b for r in mission_rows if isinstance(r.get("ids"),list) for b in r["ids"] if b in ("breaker_1","breaker_2","breaker_3")})
+    finish=end.get("t") if end and outcome!="stuck" else final.get("end_t",final.get("t"))
+    if not all(type(v) in (float,int) and math.isfinite(v) for v in (start.get("t"),finish)) or finish<start["t"]:
+        return AttemptResult("program_failed",paused=True,reason="invalid_time")
     elapsed=max(0.,float(finish)-float(start["t"]))
     return AttemptResult(outcome,elapsed,max(nodes) if nodes else None,
-                         int(max(breakers)) if breakers else None,paused=True,breaker_ids=ids)
+                         int(max(breakers)) if breakers else None,paused=True,breaker_ids=ids,
+                         last_place=nodes[-1] if nodes else None, mission_completed=completed,
+                         last_confirmed_node=confirmed[-1] if confirmed else None)
 
 
 def until(text, now):
