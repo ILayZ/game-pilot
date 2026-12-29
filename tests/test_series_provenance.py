@@ -276,6 +276,77 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(len(backend.calls),1)
         self.assertEqual(series.read_report(self.out)["completed_slots"],1)
 
+    def _raw_breaker_pair(self, name, snapshots, final_snapshot=None):
+        """Raw play rows -> classifier -> persisted series -> read-only report."""
+        def classify_snapshots(items, final=None):
+            events = [dict(event="start", t=0)]
+            events.extend(dict(event="mission", t=i+1, complete=False, **fields)
+                          for i,fields in enumerate(items))
+            end = dict(event="route_end", t=len(items)+2, over=True)
+            if final is not None:
+                end["mission"] = dict(complete=False, **final)
+            events += [end, dict(event="series_end", t=len(items)+3, paused=True)]
+            # Verify real JSON array/object semantics; no handcrafted result.
+            return series.classify(json.loads(json.dumps(events)),0)
+        a = classify_snapshots([dict(breakers=0,ids=[])])
+        b = classify_snapshots(snapshots,final_snapshot)
+        self.assertEqual((a.outcome,b.outcome),("caught","caught"))
+        self.out = Path(self.tmp.name) / ("series-" + name)
+        backend = Backend()
+        values = iter((a,b))
+        def attempt(folder,flags,minutes):
+            backend.calls.append(tuple(flags))
+            return next(values)
+        backend.run_attempt=attempt
+        report=self.run_series(backend,between_stop=lambda:len(backend.calls)==2)
+        replay=series.read_report(self.out)
+        self.assertEqual(report["paired"],replay["paired"])
+        self.assertEqual(report["paired"]["complete_pairs"],1)
+        return report["paired"],report["summary"]
+
+    def test_raw_malformed_breaker_snapshots_never_gain_progress(self):
+        for name,invalid in (
+                ("duplicate",dict(breakers=1,ids=["breaker_1","breaker_1"])),
+                ("fraction",dict(breakers=1.8,ids=["breaker_1"])),
+                ("foreign-id",dict(breakers=1,ids=["breaker_1","invalid"])),
+                ("bool",dict(breakers=True,ids=["breaker_1"])),
+                ("wrong-count",dict(breakers=2,ids=["breaker_1"])),
+                ("no-ids",dict(breakers=0)),
+                ("bad-empty",dict(breakers=0,ids=["invalid"])),
+                ("missing-count",dict(ids=["breaker_1"])),
+                ("non-list",dict(breakers=1,ids="breaker_1")),
+                ("non-string",dict(breakers=1,ids=[["breaker_1"]]))):
+            with self.subTest(name=name):
+                paired,summary=self._raw_breaker_pair(name,[invalid])
+                pair=paired["pairs"][0]
+                self.assertIsNone(pair["B"]["confirmed_breaker_ids"])
+                self.assertIsNone(pair["B_minus_A_confirmed_breakers"])
+                self.assertEqual(paired["breaker_progress"]["unknown"],1)
+                self.assertEqual(summary["B"]["breaker_ids"],{})
+
+    def test_raw_breaker_snapshot_history_repeated_or_malformed(self):
+        zero=dict(breakers=0,ids=[])
+        one=dict(breakers=1,ids=["breaker_1"])
+        two=dict(breakers=2,ids=["breaker_1","breaker_2"])
+        malformed=dict(breakers=1,ids=["breaker_1","breaker_1"])
+        for name,rows,end in (
+                ("early-malformed",[malformed,one],one),
+                ("middle-malformed",[zero,malformed,one],one),
+                ("late-malformed",[zero,one],malformed),
+                ("regression",[one,zero],zero),
+                ("conflicting-id",[one,dict(breakers=1,ids=["breaker_2"])],None),
+                ("missing-id-history",[dict(breakers=0),one],one)):
+            with self.subTest(name=name):
+                paired,summary=self._raw_breaker_pair(name,rows,end)
+                self.assertIsNone(paired["pairs"][0]["B_minus_A_confirmed_breakers"])
+                self.assertEqual(paired["breaker_progress"]["unknown"],1)
+                self.assertEqual(summary["B"]["breaker_ids"],{})
+        paired,summary=self._raw_breaker_pair("legitimate-repeated",[zero,one,one,two],two)
+        self.assertEqual(paired["pairs"][0]["B_minus_A_confirmed_breakers"],2)
+        self.assertEqual(paired["pairs"][0]["B"]["confirmed_breaker_ids"],["breaker_1","breaker_2"])
+        self.assertEqual(paired["breaker_progress"]["B_higher"],1)
+        self.assertEqual(summary["B"]["breaker_ids"],{"breaker_1":1,"breaker_2":1})
+
     def test_simultaneous_caught_and_complete_is_not_a_valid_success(self):
         rows = [dict(event="start", t=0), dict(event="mission", t=1, complete=True),
                 dict(event="route_end", t=2, over=True), dict(event="series_end", t=3, paused=True)]
