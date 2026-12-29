@@ -31,6 +31,20 @@ class SearchTest(unittest.TestCase):
         self.f.step(self.b, 1.2)
         self.assertEqual(self.locate.call_args.args[1], 273)
 
+    def test_strong_confirmation_moves_but_keeps_origin(self):
+        self.f.route.matcher.pairs = lambda *_: None
+        self.propose()
+        deadline = self.f.ordinary.deadline
+        self.locate.return_value = Fix(283, RECOVERY_STRONG, -PROBE_TURN, 1)
+        self.f.step(self.b, .6)
+        self.locate.return_value = None
+        commands = [self.f.step(self.b, t) for t in (.8, 1., 1.2)]
+        self.assertTrue(any("w" in c.hold for c in commands))
+        self.assertGreater(self.f.place, 283)
+        self.f.step(self.b, 2.4)
+        self.assertEqual((self.f.search, self.f.place), (4, 273))
+        self.assertEqual(self.f.ordinary.deadline, deadline)
+
     def test_confirm_then_lose(self):
         self.propose()
         self.locate.return_value = Fix(283, 18, -PROBE_TURN, 1)
