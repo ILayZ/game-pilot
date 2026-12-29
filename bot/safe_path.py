@@ -21,6 +21,7 @@ HORIZONS = (5, 10, 20)
 MAX_CANDIDATES = 128
 MAX_EXPANSIONS = 4096
 MAX_REJECTIONS = 128
+RISK_REL_TOL = 1e-9
 MODES = ("normal", "escape", "hide")
 WINDOWS = ("0-20", "20-35", "background")
 KEY = ("version", "section", "manual", "mode", "window")
@@ -412,23 +413,35 @@ class ShadowObserver:
         if len(usable) < 2 and base["status"] == "scored":
             return fallback("no_alternative", keep=True)
 
-        def rank(p):
-            return (_risk_rank(p), p["time_confidence_cost"], p["seconds"], p["path"])
+        # Define one equivalence band relative to the global minimum.
+        # Pairwise approximate comparisons need not be transitive and
+        # can make ranking traversal-order dependent. An absolute floor
+        # would erase genuinely different very small positive exposures.
+        min_risk = min(_risk_rank(p) for p in usable)
+        def risk_tied(p):
+            return math.isclose(_risk_rank(p), min_risk,
+                                rel_tol=RISK_REL_TOL, abs_tol=0.)
+        eligible = [p for p in usable if risk_tied(p)]
 
-        best = min(usable, key=rank)
-        # Keep the existing route on a tied hazard/time score; do not
-        # oscillate for deterministic identifier tie breaking.
-        if base["status"] == "scored" and rank(best)[:3] == rank(base)[:3]:
+        def time_rank(p):
+            return (p["time_confidence_cost"], p["seconds"], p["legacy_cost"])
+
+        best = min(eligible, key=lambda p: (*time_rank(p), p["path"]))
+        # Keep the existing route on a tied risk/time/legacy score; do
+        # not oscillate for deterministic identifier tie breaking.
+        base_tied = base["status"] == "scored" and risk_tied(base)
+        if base_tied and time_rank(best) == time_rank(base):
             best = base
         d.update(status="scored", shadow_path=best["path"])
         if base["status"] != "scored":
             d["reason"] = "baseline_shelter_rejected"
         else:
-            d["hazard_delta"] = best["hazard"] - base["hazard"]
+            d["hazard_delta"] = 0. if base_tied else best["hazard"] - base["hazard"]
             d["seconds_delta"] = best["seconds"] - base["seconds"]
             d["reason"] = ("baseline_preferred" if best is base else
+                           "time_tiebreak" if base_tied else
                            "lower_hazard" if best["hazard"] < base["hazard"] else
-                           "lower_exposure" if _risk_rank(best) < _risk_rank(base) else "time_tiebreak")
+                           "lower_exposure")
         # Only a different first edge is a proposed deviation at this
         # opportunity. A later branch is reevaluated when reached.
         d["proposed_deviation"] = best["path"][0] != d["baseline_path"][0]
@@ -436,9 +449,9 @@ class ShadowObserver:
             self._deviations[s.attempt] += 1
         for p in usable:
             p["reason"] = ("shadow_selected" if p is best else
-                           "higher_hazard" if p["hazard"] > best["hazard"] else
-                           "higher_exposure" if _risk_rank(p) > _risk_rank(best) else
-                           "higher_time_cost" if rank(p)[:3] > rank(best)[:3] else
+                           ("higher_hazard" if p["hazard"] > best["hazard"]
+                            else "higher_exposure") if not risk_tied(p) else
+                           "higher_time_cost" if time_rank(p) > time_rank(best) else
                            "equal_rank_not_selected")
         return d
 

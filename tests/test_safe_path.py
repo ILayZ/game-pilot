@@ -121,6 +121,36 @@ class ShadowTests(unittest.TestCase):
         self.assertAlmostEqual(paths["direct"]["hazard"], -math.expm1(-6/120.))
         self.assertAlmostEqual(paths["long-0"]["hazard"], -math.expm1(-30/120.))
 
+    def test_equal_duration_uniform_rate_ignores_roundoff(self):
+        # One 10s edge vs two 5s edges. Same true risk; binary64 roundoff
+        # makes the split path's exposure about 2.8e-17 lower at this rate.
+        names = ("start", "middle", "exit")
+        anchors = {name: Anchor(name, False) for name in names}
+        sections = {name: i for i, name in enumerate(names)}
+        for confidence in (1., .9):
+            def edge(id, src, dst, seconds, conf):
+                return Edge(id, src, dst, id, seconds, 0., conf, (), "travel", None, 12)
+            edges = [edge("a-direct", "start", "exit", 10., 1.),
+                     edge("b-split", "start", "middle", 5., confidence),
+                     edge("c-split", "middle", "exit", 5., confidence)]
+            g = RouteGraph(None, "start", "exit", (), anchors, {e.id: e for e in edges})
+            data = {h: {"groups": [dict(version="fixture-v1", section=section,
+                    manual=False, mode="normal", window=window, status="ok",
+                    probability=-math.expm1(-h*.022), baseline=.2)
+                    for section in sections.values()
+                    for window in ("0-20", "20-35", "background")]}
+                    for h in (5, 10, 20)}
+            observer = self.sp.ShadowObserver(g, sections, self.sp.FrozenForecast(
+                    data, frozen_at=80., source_attempts=("train",)))
+            with self.subTest(confidence=confidence):
+                result = observer.observe(self.snap)
+                self.assertEqual(result["baseline_path"], ["a-direct"])
+                self.assertEqual(result["shadow_path"], ["a-direct"])
+                self.assertEqual(result["reason"], "baseline_preferred")
+                self.assertFalse(result["proposed_deviation"])
+                self.assertEqual(observer.report()["proposed_deviations"], 0)
+                self.assertEqual(result["hazard_delta"], 0.)
+
     def test_cumulative_hazard_numerical_endpoints(self):
         for probability in (0., 1., 1e-20, math.nextafter(1., 0.)):
             with self.subTest(probability=probability):
