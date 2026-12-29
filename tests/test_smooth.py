@@ -65,14 +65,12 @@ class SmoothLookahead(unittest.TestCase):
         f.route.nodes = [Node(frozenset({"w"}), h) for h in headings]
         return f
 
-    def test_cannot_look_past_stationary_tap_wait_or_sharp_node(self):
-        for barrier in ("stationary", "tap", "wait", "sharp"):
+    def test_cannot_look_past_tap_wait_or_sharp_node(self):
+        for barrier in ("tap", "wait", "sharp"):
             with self.subTest(barrier=barrier):
                 f = self.follower([0., 8., 10., 12.])
                 n = f.route.nodes[1]
-                if barrier == "stationary":
-                    n.hold = frozenset()
-                elif barrier == "tap":
+                if barrier == "tap":
                     n.tap = "e"
                 elif barrier == "wait":
                     n.after = 2.
@@ -81,6 +79,37 @@ class SmoothLookahead(unittest.TestCase):
                 self.assertEqual(f._target_heading(0), 0.)
         f = self.follower([0., 8., 10., 12.])
         self.assertAlmostEqual(f._target_heading(0), 6.)
+
+    def test_small_taught_turns_on_the_spot_do_not_add_standing(self):
+        """29.12: плавный режим ждал на каждом стоячем узле точности 3 градуса и стоял вдвое дольше обычного."""
+        walk, stand = frozenset({"w", "shift"}), frozenset()
+        nodes, heading = [], 0.
+        for turn in (24., -20., 30., -24., 10., -30.):
+            nodes += [Node(walk, heading) for _ in range(5)] + [Node(stand, heading + turn / 2)]
+            heading += turn
+        nodes += [Node(walk, heading) for _ in range(5)]
+
+        def standing(smooth):
+            f = self.follower([0.], smooth=smooth)
+            f.route.nodes, f.heading = nodes, 0.
+            f._waits_for_dark = lambda *a: False
+            frame, still = np.full((360, 576), 90, np.uint8), 0
+            for tick in range(1000):
+                if f.place >= len(nodes) - 3:
+                    return still
+                f.seen_at = tick * .05
+                still += "w" not in f.step(frame, tick * .05).hold
+            self.fail("не дошёл до конца")
+
+        self.assertLessEqual(standing(True), standing(False) * 1.6)
+
+    def test_walks_out_of_a_turn_but_not_next_to_a_tap(self):
+        f = self.follower([0.] * 6)
+        self.assertTrue(f._may_walk(18., 0))
+        self.assertFalse(f._may_walk(22., 0))
+        f.route.nodes[2].tap = "e"
+        self.assertFalse(f._may_walk(18., 0))
+        self.assertFalse(self.follower([0.] * 6, smooth=False)._may_walk(18., 0))
 
     def test_synthetic_zigzag_has_fewer_reversals(self):
         # +/-10 deg bends with intervening straight nodes. The extra +/-20
