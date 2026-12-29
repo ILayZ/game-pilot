@@ -185,6 +185,12 @@ class WarningTest(unittest.TestCase):
         self.assertEqual(out["retreats"]["chica"]["unattributed_retreats"],1)
         self.assertEqual(out["retreats"]["chica"].get("false_retreats",0),0)
 
+    def test_recorded_threshold_below_live_detector_floor_refused(self):
+        m,r=fixture([encounter("e","chica")],
+                    [(1,2.,2.2,[("e",BOX)],[("chica",BOX,None)])])
+        with self.assertRaisesRegex(ValueError,"recorded score"):
+            analyse_run(m,r,score=.25)
+
     def test_high_audit_threshold_does_not_change_actual_reaction(self):
         m,r=fixture([encounter("e","chica")],
             [(1,2.,2.2,[("e",BOX)],[("chica",BOX,None)])],
