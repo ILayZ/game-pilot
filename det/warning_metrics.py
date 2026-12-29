@@ -199,7 +199,7 @@ def valid_source(e, submissions, labels, frames):
 
 def analyse_run(manifest, review, score=.4):
     events, reviewed, seconds, frames, encounters, labels = validate(manifest,review)
-    require(number(score) and .25 <= score <= 1, "invalid score threshold")
+    require(number(score) and .4 <= score <= 1, "recorded score threshold must be >=.4")
     results, submissions = {}, {}
     observations = {k:dict(id=k,kind=e["kind"],caught=e["caught"],
                            visible_seconds=sum(b-a for a,b in e["visible"]),
