@@ -1,14 +1,14 @@
 """GP-38: observational comparison of GP-11 paths (no input side effects).
 
 Consume the frozen GP-37 group-table contract, never fit a model or read a
-current attempt's future. Risk here is the maximum historical horizon
-estimate along a hypothetical path, NOT the probability of being caught
-on that path. The default GP-11 controller is intentionally untouched.
+current attempt's future. Risk here is a duration-adjusted cumulative
+heuristic over historical horizon estimates, NOT a calibrated probability
+of being caught on that path. The default GP-11 controller is intentionally untouched.
 """
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import re
@@ -156,7 +156,7 @@ def _path_info(path, shelter=None, return_path=None):
                 time_confidence_cost=sum(e.seconds * (2 - e.confidence) for e in path),
                 planned_goals=[e.confirmation.goal for e in path if e.confirmation],
                 shelter=shelter, return_path=_ids(return_path), hazard=None,
-                estimate_inputs=[], status="candidate", reason=None)
+                risk_exposure=None, estimate_inputs=[], status="candidate", reason=None)
 
 
 def _candidates(graph, s):
@@ -260,7 +260,7 @@ def _score(path, info, sections, s, frozen):
         # outcome is read. Do not extrapolate a 20s probability to longer edges.
         estimate = frozen.estimate(h, s.version, section, s.manual, s.mode,
                                     alarm_window(when, s.last_alarm_at))
-        estimate.update(edge=edge.id, planned_at=when,
+        estimate.update(edge=edge.id, seconds=edge.seconds, planned_at=when,
                         hypothetical=bool(info["estimate_inputs"]))
         info["estimate_inputs"].append(estimate)
         if estimate["status"] != "ok":
@@ -270,14 +270,43 @@ def _score(path, info, sections, s, frozen):
     if not info["estimate_inputs"]:
         info.update(status="unavailable", reason="forecast_empty_path")
         return
-    info.update(hazard=max(e["probability"] for e in info["estimate_inputs"]), status="scored")
+    # Historical P_h is a horizon-specific conditional estimate. Assume
+    # a constant within-edge hazard rate and independent edge survival
+    # factors for this *hypothetical* route; neither is validated in play.
+    # Work in negative-log-survival space for near-zero probabilities and
+    # long paths, then map to [0,1] with expm1. P==1 has infinite exposure
+    # even for a fractional horizon; represent that explicitly as JSON null
+    # with status=scored and hazard=1. Never silently clip input estimates.
+    inputs = info["estimate_inputs"]
+    if any(e["probability"] == 1 for e in inputs):
+        exposure, hazard = None, 1.
+    else:
+        exposure = math.fsum(-math.log1p(-e["probability"]) *
+                             (e["seconds"] / e["horizon"]) for e in inputs)
+        hazard = -math.expm1(-exposure)
+    info.update(hazard=hazard, risk_exposure=exposure, status="scored")
+
+
+def _risk_rank(info):
+    # Finite log-survival exposure preserves ordering even if displayed
+    # hazards round to 1. Exact P_h=1 in any edge is ranked as infinity.
+    return float("inf") if info["risk_exposure"] is None else info["risk_exposure"]
+
+
+def _snapshot_copy(s):
+    # Snapshot is frozen but caller-owned mappings can still mutate.
+    # Normalize MappingProxyType (and other Mapping instances) to dict.
+    return deepcopy(replace(s,
+        blocked=dict(s.blocked) if isinstance(s.blocked, Mapping) else s.blocked,
+        visits=dict(s.visits) if isinstance(s.visits, Mapping) else s.visits))
 
 
 class ShadowObserver:
     """Non-controlling, bounded comparison of identical snapshots.
 
     Caller invokes at decision opportunities, not every frame. Repeated
-    (attempt, opportunity) is idempotent and contributes once to coverage.
+    (attempt, opportunity) with the same snapshot is idempotent and
+    contributes once to coverage. A conflicting snapshot raises ValueError.
     The counter limits *proposed* deviations, not actual GP-11 switches.
     """
     def __init__(self, graph, sections, forecast, log=None):
@@ -285,17 +314,21 @@ class ShadowObserver:
         self.sections = MappingProxyType(dict(sections))
         self.forecast = forecast
         self.log = log
-        self._results, self._deviations = {}, Counter()
+        self._results, self._snapshots, self._deviations = {}, {}, Counter()
 
     def observe(self, snapshot):
         s = snapshot
         if not isinstance(s.attempt, str) or not s.attempt or not isinstance(s.opportunity, str) or not s.opportunity:
             raise ValueError("attempt and opportunity need stable, nonempty string IDs")
         key = s.attempt, s.opportunity
+        frozen_snapshot = _snapshot_copy(s)
         if key in self._results:
+            if frozen_snapshot != self._snapshots[key]:
+                raise ValueError("conflicting snapshot for existing attempt/opportunity")
             return deepcopy(self._results[key])
-        decision = self._compare(s)
+        decision = self._compare(frozen_snapshot)
         # Copy for both the caller and the log; neither can rewrite receipts.
+        self._snapshots[key] = frozen_snapshot
         self._results[key] = deepcopy(decision)
         if self.log is not None:
             self.log("graph_shadow", **deepcopy(decision))
@@ -380,7 +413,7 @@ class ShadowObserver:
             return fallback("no_alternative", keep=True)
 
         def rank(p):
-            return (p["hazard"], p["time_confidence_cost"], p["seconds"], p["path"])
+            return (_risk_rank(p), p["time_confidence_cost"], p["seconds"], p["path"])
 
         best = min(usable, key=rank)
         # Keep the existing route on a tied hazard/time score; do not
@@ -394,7 +427,8 @@ class ShadowObserver:
             d["hazard_delta"] = best["hazard"] - base["hazard"]
             d["seconds_delta"] = best["seconds"] - base["seconds"]
             d["reason"] = ("baseline_preferred" if best is base else
-                           "lower_hazard" if best["hazard"] < base["hazard"] else "time_tiebreak")
+                           "lower_hazard" if best["hazard"] < base["hazard"] else
+                           "lower_exposure" if _risk_rank(best) < _risk_rank(base) else "time_tiebreak")
         # Only a different first edge is a proposed deviation at this
         # opportunity. A later branch is reevaluated when reached.
         d["proposed_deviation"] = best["path"][0] != d["baseline_path"][0]
@@ -403,6 +437,7 @@ class ShadowObserver:
         for p in usable:
             p["reason"] = ("shadow_selected" if p is best else
                            "higher_hazard" if p["hazard"] > best["hazard"] else
+                           "higher_exposure" if _risk_rank(p) > _risk_rank(best) else
                            "higher_time_cost" if rank(p)[:3] > rank(best)[:3] else
                            "equal_rank_not_selected")
         return d

@@ -2,6 +2,7 @@
 from dataclasses import replace
 import io
 import json
+import math
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
@@ -85,9 +86,69 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(summary["opportunities"], 1)
         self.assertEqual(summary["scored"], 1)
         self.assertEqual(summary["paired"], 1)
-        self.assertAlmostEqual(summary["mean_hazard_delta"], -.8)
+        # Independent product expression on the same invented fixture.
+        direct = 1 - .9 * .1 * .9**(.2+.4)
+        detour = 1 - .9**(1+.8+.2+.4)
+        self.assertAlmostEqual(summary["mean_hazard_delta"], detour-direct)
         self.assertEqual(summary["mean_seconds_delta"], 3.)
         self.assertEqual(summary["proposed_deviations"], 1)
+
+    def test_uniform_rate_longer_path_not_preferred(self):
+        # Same rate everywhere. One six-second edge versus six five-second
+        # edges -- the old maximum of rounded horizon estimates preferred 30s.
+        names = ("start", "a", "b", "c", "d", "e", "exit")
+        anchors = {name: Anchor(name, False) for name in names}
+        def edge(id, src, dst, seconds):
+            return Edge(id, src, dst, id, seconds, 0., 1., (), "travel", None, 12)
+        edges = [edge("direct", "start", "exit", 6.)]
+        edges += [edge(f"long-{i}", src, dst, 5.)
+                  for i, (src, dst) in enumerate(zip(names, names[1:]))]
+        g = RouteGraph(None, "start", "exit", (), anchors, {e.id: e for e in edges})
+        sections = {name: i for i, name in enumerate(names)}
+        data = {h: {"groups": [dict(version="fixture-v1", section=section,
+                manual=False, mode="normal", window=window, status="ok",
+                probability=-math.expm1(-h/120.), baseline=.2)
+                for section in sections.values()
+                for window in ("0-20", "20-35", "background")]}
+                for h in (5, 10, 20)}
+        observer = self.sp.ShadowObserver(g, sections, self.sp.FrozenForecast(
+                data, frozen_at=80., source_attempts=("train",)))
+        result = observer.observe(self.snap)
+        self.assertEqual(result["baseline_path"], ["direct"])
+        self.assertEqual(result["shadow_path"], ["direct"])
+        self.assertEqual(result["reason"], "baseline_preferred")
+        paths = {p["path"][0]: p for p in result["alternatives"]}
+        self.assertAlmostEqual(paths["direct"]["hazard"], -math.expm1(-6/120.))
+        self.assertAlmostEqual(paths["long-0"]["hazard"], -math.expm1(-30/120.))
+
+    def test_cumulative_hazard_numerical_endpoints(self):
+        for probability in (0., 1., 1e-20, math.nextafter(1., 0.)):
+            with self.subTest(probability=probability):
+                data = table()
+                for rows in data.values():
+                    for row in rows["groups"]:
+                        row["probability"] = probability
+                result = self.observer(data).observe(self.snap)
+                self.assertEqual(result["status"], "scored")
+                if probability in (0., 1.):
+                    self.assertEqual(result["shadow_path"], result["baseline_path"])
+                else:
+                    # Equal probability at different horizons is NOT equal
+                    # rate. The detour has lower cumulative exposure here.
+                    self.assertEqual(result["shadow_path"][0], "b-detour")
+                for p in result["alternatives"]:
+                    self.assertTrue(0. <= p["hazard"] <= 1.)
+                    if probability == 0.:
+                        self.assertEqual(p["hazard"], 0.)
+                    elif probability == 1.:
+                        self.assertEqual(p["hazard"], 1.)
+                    elif probability == 1e-20:
+                        # Nonzero despite 1-p rounding to 1 in binary64.
+                        exposure = math.fsum(e["seconds"]/e["horizon"]
+                                             for e in p["estimate_inputs"])
+                        self.assertGreater(p["hazard"], 0.)
+                        self.assertAlmostEqual(p["hazard"]/probability, exposure)
+                json.dumps(result, allow_nan=False)
 
     def test_incomplete_support_never_treated_as_low_risk(self):
         for kind in ("missing", "insufficient_data", "nan", "bool", "duplicate"):
@@ -197,6 +258,20 @@ class ShadowTests(unittest.TestCase):
         a = observer.observe(self.snap)
         b = observer.observe(self.snap)
         self.assertEqual(a, b)
+        self.assertEqual(observer.report()["opportunities"], 1)
+        self.assertEqual(len(self.events), 1)
+
+    def test_duplicate_changed_snapshot_is_rejected(self):
+        observer = self.observer()
+        blocked = {}
+        original = replace(self.snap, blocked=blocked)
+        first = observer.observe(original)
+        self.assertEqual(observer.observe(replace(original, blocked={})), first)
+        blocked["a-main"] = 101.
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            observer.observe(original)
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            observer.observe(replace(self.snap, now=101.))
         self.assertEqual(observer.report()["opportunities"], 1)
         self.assertEqual(len(self.events), 1)
 
