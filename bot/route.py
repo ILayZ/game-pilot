@@ -378,6 +378,7 @@ class RecoveryReturn:
     search: int
     heading_offset: float
     accepted: tuple
+    allow_motion: bool = False
 
 
 class InteractionHistory:
@@ -453,6 +454,8 @@ class Follower:
         h.skipped.update(i for i in range(node) if h.needs_input(i) and i not in h.pending)
 
     def _press(self, i, now):
+        if self.relock and self.relock.allow_motion:
+            self.relock = None
         h = self.history
         if self.success and h.tries.get(i, 0) >= TRIES:
             return self._fail(i)
@@ -513,7 +516,8 @@ class Follower:
 
     @property
     def smooth_path(self):
-        return self.smooth and not self.smooth_suspended and not (self.recovery or self.relock)
+        return (self.smooth and not self.smooth_suspended and not self.recovery
+                and (self.relock is None or self.relock.allow_motion))
 
     def reconcile_turn(self, command, segments, ok):
         """Replace an optimistically planned turn with successful actual input."""
@@ -621,7 +625,9 @@ class Follower:
                     return self._press(retry, now)
                 if now - self.relock.seen >= SEARCH_AFTER or now >= self.relock.recovery.deadline:
                     self._resume_recovery(now)
-                return Command()
+                    return Command()
+                if not self.relock.allow_motion or self.place >= len(nodes) - END_NODES:
+                    return Command()
         if self.route.now[1] is not None:
             self.black_at = now
         elif now - self.black_at < BLACK_WAIT:           # экран чёрный: стоим, пока что-то не станет видно
@@ -1076,9 +1082,11 @@ class Follower:
                 self.ordinary = None
             # Сильному узнаванию при обычном поиске верим и без него: дальше бывает участок,
             # где узнавать нечего, и стоять там хуже, чем идти по памяти.
-            if accepted and not (ordinary and fix.points >= RECOVERY_STRONG):
+            # A strong second observation permits motion, but the first was weak.
+            strong = ordinary and fix.points >= RECOVERY_STRONG
+            if accepted and (len(accepted) == 2 or not strong):
                 self.relock = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
-                                             self.heading - heading, accepted)
+                                             self.heading - heading, accepted, allow_motion=strong)
             self.place, self.heading = float(fix.node), heading
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
