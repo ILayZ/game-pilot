@@ -41,6 +41,7 @@ DARK = 3               # медиана яркости узла: показан 
 LIT = 8                # медиана яркости экрана: точно не темно
 DARK_WAIT = 2.5        # с: показ идёт в темноту, а у нас ещё светло: столько идём дальше, не считая узлы
 SHARP = 15             # градусы: круче этого поворачиваем стоя
+SMOOTH_WALK = 20       # то же для плавного хода: на показанном маршруте углы срезает не сильнее обычного
 STILL = 0.8            # с
 DODGE = (1, .4), (1, .8), (-1, 1.6), (-1, .8)   # застряли, хотя место узнаём: обходим препятствие вбок
 DODGE_NEAR = 5         # узлов: это то же препятствие
@@ -530,22 +531,25 @@ class Follower:
             target = nodes[min(len(nodes) - 1, index + LOOKAHEAD)]
             return first.heading if abs(target.heading - first.heading) > SHARP else target.heading
         headings = [first.heading]
-        if first.hold and not first.tap and not first.after:
+        if not first.tap and not first.after:
             for node in nodes[index + 1:index + LOOKAHEAD + 1]:
-                if (not node.hold or node.tap or node.after
+                if (node.tap or node.after
                         or abs(node.heading - headings[-1]) > SHARP
                         or abs(node.heading - first.heading) > SHARP):
                     break
                 headings.append(node.heading)
         return sum(headings) / len(headings)
 
+    def _may_walk(self, error, index):
+        """Плавный поворот дольше резкого: его конец проходим на ходу. Перед нажатием и ожиданием ждём, как раньше."""
+        near = self.route.nodes[index:index + LOOKAHEAD + 1]
+        return abs(error) < (SMOOTH_WALK if self.smooth_path and not any(n.tap or n.after for n in near) else SHARP)
+
     def _can_advance_stationary(self, node):
         nodes = self.route.nodes
-        if not self.smooth_path:
-            return abs(nodes[node + 1].heading - self.heading) < SHARP
-        return (not nodes[node + 1].after and
-                abs(nodes[node].heading - self.heading) < 3 and
-                abs(nodes[node + 1].heading - self.heading) < 3)
+        if self.smooth_path and nodes[node + 1].after:
+            return False
+        return self._may_walk(nodes[node + 1].heading - self.heading, node)
 
     def _smooth_turn(self, error, dt):
         if dt <= 0 or error == 0:
@@ -669,8 +673,7 @@ class Follower:
         if self._stuck(now):
             return Command(frozenset({self.dodge, "shift"}))
         error = self._target_heading(index) - self.heading
-        tolerance = 3 if self.smooth_path and not nodes[index].hold else SHARP
-        aligned = abs(error) < tolerance
+        aligned = self._may_walk(error, index)
         short = self._short(fix, now)
         if short:
             error = nodes[fix.node].heading - self.heading
