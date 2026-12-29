@@ -54,10 +54,15 @@ def evaluate(runs, split, minimum=5):
 
 
 def _risk(items, horizon, minimum):
-    # Require distinct runs still under observation at the horizon, even
-    # when every earlier observation ended in capture.
-    support = len({i for i, duration, _ in items if duration >= horizon})
+    # Captures resolve the outcome early. For a thin horizon risk set,
+    # require a strict majority of runs with known outcomes and either
+    # follow-up to the horizon or KM survival reaching zero.
+    reached = {i for i, d, _ in items if d >= horizon}
+    known = reached | {i for i, _, event in items if event}
+    support = len(known)
     if support < minimum:
+        return support, None
+    if len(reached) < minimum and 2 * support <= len({i for i, _, _ in items}):
         return support, None
     remaining = len(items)
     survival = 1.0
@@ -67,6 +72,8 @@ def _risk(items, horizon, minimum):
         # Captures precede censoring at the same instant.
         survival *= 1 - sum(event for _, _, event in batch) / remaining
         remaining -= len(batch)
+    if not reached and survival > 0:
+        return support, None
     return support, 1 - survival
 
 
@@ -95,10 +102,10 @@ def _compare(runs, split, horizon, minimum):
         n, probability = estimates.get(key, (0, None))
         nb, baseline = estimates.get(key[:-1] + ("background",), (0, None))
         nt, observed = _risk(items, horizon, minimum)
-        supported = min(n, nb, nt) >= minimum
+        supported = None not in (probability, baseline, observed)
         groups.append(dict(version=version, section=section, manual=manual, mode=mode,
                            window=window, train_attempts=n, background_attempts=nb,
-                           weighting="per second, attempts counted at horizon",
+                           weighting="per second, attempts with known outcomes",
                            test_attempts=nt, seconds=len(items), observed=observed,
                            train_seconds=len(train[key]),
                            train_censored=sum(d < horizon and not e for _, d, e in train[key]),
