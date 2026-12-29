@@ -1,0 +1,19 @@
+{
+ "chica close": {
+  "seen": 63,
+  "all": 66
+ },
+ "chica far": {
+  "seen": 0,
+  "all": 7
+ },
+ "false": 2,
+ "monty close": {
+  "seen": 14,
+  "all": 18
+ },
+ "monty far": {
+  "seen": 1,
+  "all": 3
+ }
+}

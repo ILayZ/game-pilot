@@ -1,6 +1,6 @@
 name: replay
 
-# Кадры прошлых попыток: узнаёт ли бот дорогу не хуже, чем раньше. Подробности: docs/REPLAY.md
+# Кадры прошлых попыток: узнаёт ли бот дорогу и врагов не хуже, чем раньше. Подробности: docs/REPLAY.md
 on:
   push:
     branches: [main]
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ILayZ/game-pilot-recordings
-          ref: a40a61629b450331b679c70c6cd04cdd22508076    # одни и те же кадры для всех
+          ref: 4565468f964b32b537c486cce62acf84af85d8ae    # одни и те же кадры для всех
           path: recordings
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -35,3 +35,5 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - run: python replay_check.py recordings
+      - run: python detect_check.py recordings
+        if: ${{ !cancelled() }}      # и тогда, когда дорога стала хуже
