@@ -1,17 +1,24 @@
 """GP-37 offline comparison. Pass whole GP-32 runs in chronological order
 (oldest first, never sort by relative t). Only delivered alarms count.
 One prediction per observed second. Overlapping windows are correlated.
-Early non-capture endings are censored, which may bias observed rates.
+Kaplan-Meier assumes independent censoring within each group. Long attempts
+contribute more seconds. Estimates apply only to confirmed positions.
 No control actions. GP-38 may inspect groups with status ok only.
 """
 from collections import defaultdict
-from statistics import mean
+from itertools import groupby
 
 from risk_map import analyze
 
 
 def samples(rows, horizon):
-    """Yield (context, label). Future observations determine only the label."""
+    """Complete labels for diagnostics only. Never fit on this subset."""
+    for key, duration, event in _followup(rows, horizon):
+        if key[1] is not None and (event or duration >= horizon):
+            yield key, int(event)
+
+
+def _followup(rows, horizon):
     end = rows[-1]["t"]
     caught = rows[-1].get("outcome") == "caught"
     alarm = None
@@ -23,10 +30,9 @@ def samples(rows, horizon):
         while t < following["t"]:
             age = float("inf") if alarm is None else t - alarm
             window = "0-20" if age < 20 else "20-35" if age < 35 else "background"
-            if (row.get("confirmed") is True and type(section) is int and section >= 0
-                    and (caught or t + horizon <= end)):
-                yield (row["version"], section, row["manual"], row["mode"], window), int(
-                    caught and end <= t + horizon)
+            known = row.get("confirmed") is True and type(section) is int and section >= 0
+            key = (row["version"], section if known else None, row["manual"], row["mode"], window)
+            yield key, min(end - t, horizon), caught and end <= t + horizon
             t += 1
 
 
@@ -47,35 +53,71 @@ def evaluate(runs, split, minimum=5):
     return {h: _compare(runs, split, h, minimum) for h in (5, 10, 20)}
 
 
+def _risk(items, horizon, minimum):
+    # Require distinct runs still under observation at the horizon, even
+    # when every earlier observation ended in capture.
+    support = len({i for i, duration, _ in items if duration >= horizon})
+    if support < minimum:
+        return support, None
+    remaining = len(items)
+    survival = 1.0
+    by_time = lambda item: item[1]
+    for _, tied in groupby(sorted(items, key=by_time), key=by_time):
+        batch = list(tied)
+        # Captures precede censoring at the same instant.
+        survival *= 1 - sum(event for _, _, event in batch) / remaining
+        remaining -= len(batch)
+    return support, 1 - survival
+
+
 def _compare(runs, split, horizon, minimum):
-    train = defaultdict(list)
-    test = defaultdict(list)
+    train, test = defaultdict(list), defaultdict(list)
+    excluded = defaultdict(lambda: [0, set()])
     for i, rows in enumerate(runs):
         target = train if i < split else test
-        for key, label in samples(rows, horizon):
-            target[key].append((i, label))
+        for key, duration, event in _followup(rows, horizon):
+            if key[1] is None:
+                version, _, manual, mode, window = key
+                cell = (i < split, version, manual, mode, window)
+                excluded[cell][0] += 1
+                if event:
+                    excluded[cell][1].add(i)
+                continue
+            target[key].append((i, duration, event))
 
-    def stats(items):
-        return len({i for i, _ in items}), mean(y for _, y in items) if items else None
-
+    estimates = {k: _risk(v, horizon, minimum) for k, v in train.items()}
     groups = []
-    errors, baseline_errors = [], []
-    for key, items in sorted(test.items()):
+    count = 0
+    error = baseline_error = 0.0
+    for key in sorted(train.keys() | test.keys()):
         version, section, manual, mode, window = key
-        n, probability = stats(train[key])
-        nb, baseline = stats(train[key[:-1] + ("background",)])
-        nt, observed = stats(items)
+        items = test[key]
+        n, probability = estimates.get(key, (0, None))
+        nb, baseline = estimates.get(key[:-1] + ("background",), (0, None))
+        nt, observed = _risk(items, horizon, minimum)
         supported = min(n, nb, nt) >= minimum
         groups.append(dict(version=version, section=section, manual=manual, mode=mode,
                            window=window, train_attempts=n, background_attempts=nb,
+                           weighting="per second, attempts counted at horizon",
                            test_attempts=nt, seconds=len(items), observed=observed,
+                           train_seconds=len(train[key]),
+                           train_censored=sum(d < horizon and not e for _, d, e in train[key]),
+                           test_censored=sum(d < horizon and not e for _, d, e in items),
                            probability=probability if supported else None,
                            baseline=baseline if supported else None,
                            status="ok" if supported else "insufficient_data"))
         if supported and window != "background":
-            errors.extend((probability - y) ** 2 for _, y in items)
-            baseline_errors.extend((baseline - y) ** 2 for _, y in items)
-    return dict(status="ok" if errors else "insufficient_data", n=len(errors),
-                brier=mean(errors) if errors else None,
-                baseline_brier=mean(baseline_errors) if errors else None,
-                groups=groups)
+            # Constant forecast within a cell: integrate binary loss against
+            # held-out KM risk, using identical weights for both predictors.
+            count += len(items)
+            for_baseline = observed * (1 - baseline)**2 + (1 - observed) * baseline**2
+            baseline_error += len(items) * for_baseline
+            error += len(items) * (observed * (1 - probability)**2 + (1 - observed) * probability**2)
+    # Unknown positions cannot be attributed to a particular section.
+    skipped = [dict(split="train" if training else "test", version=v, manual=m,
+                    mode=mode, window=w, seconds=seconds, captures=len(events))
+               for (training, v, m, mode, w), (seconds, events) in sorted(excluded.items())]
+    return dict(status="ok" if count else "insufficient_data", n=count,
+                brier=error / count if count else None,
+                baseline_brier=baseline_error / count if count else None,
+                groups=groups, excluded_unknown=skipped)
