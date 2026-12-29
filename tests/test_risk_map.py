@@ -1,5 +1,5 @@
 import unittest
-from risk_map import analyze
+from risk_map import analyze, from_play
 
 
 class Risk(unittest.TestCase):
@@ -18,6 +18,26 @@ class Risk(unittest.TestCase):
         self.assertEqual(sum(r["seconds"] for r in data if r["section"]=="unknown"), 11)
         self.assertEqual(sum(r["entries"] for r in data if r["section"]=="1"), 3)
         self.assertTrue(all(r["small"] for r in data))
+
+    def test_capture_after_losing_the_place_counts_for_the_last_known_section(self):
+        rows = [dict(version="v", attempt="a", manual=False, mode="normal", t=t, section=s,
+                     confirmed=s is not None, outcome="caught" if t == 9 else "")
+                for t, s in ((0, 0), (4, 1), (6, None), (9, None))]
+        data = {b["section"]: b for b in analyze(rows)}
+        self.assertEqual({k: b["caught"] for k, b in data.items()}, {"0": 0, "1": 0, "unknown": 1})
+        self.assertEqual({k: b["caught_last_known"] for k, b in data.items()}, {"0": 0, "1": 1, "unknown": 0})
+
+    def test_reads_a_play_journal(self):
+        follow = lambda t, place, **k: dict(event="follow", t=t, place=place, points=50, search=0, fleeing=False, **k)
+        journal = [dict(event="start", t=1.), follow(2., 10), follow(3., 210), dict(event="danger_cue", t=4.),
+                   dict(event="hide_entered", t=5.), dict(event="hide_left", t=8.),
+                   dict(follow(9., 211), points=None), dict(event="route_end", t=10., over=True)]
+        rows = from_play(journal, "v", "a", (207, 346), "caught")
+        self.assertEqual([(r["t"], r["section"], r["mode"], r["confirmed"]) for r in rows],
+                         [(1., 0, "normal", True), (2., 1, "normal", True), (3., 1, "normal", True),
+                          (4., 1, "hide", True), (7., 1, "normal", True), (8., 1, "normal", False), (9., 1, "normal", False)])
+        self.assertTrue(rows[2]["alarm"])
+        self.assertEqual(sum(b["caught_last_known"] for b in analyze(rows)), 1)
 
     def test_censor(self):
         rows = [dict(attempt=i, version="v", t=t, manual=False, mode="hide",
