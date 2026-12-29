@@ -1,0 +1,72 @@
+{
+ "20261228_185206": {
+  "frames": 113,
+  "right": 91,
+  "wrong": 15,
+  "missed": 7,
+  "lost": 2
+ },
+ "20261229_000514": {
+  "frames": 112,
+  "right": 96,
+  "wrong": 7,
+  "missed": 9,
+  "lost": 2
+ },
+ "20261229_092002": {
+  "frames": 79,
+  "right": 71,
+  "wrong": 0,
+  "missed": 8,
+  "lost": 1
+ },
+ "20261229_092221": {
+  "frames": 187,
+  "right": 154,
+  "wrong": 8,
+  "missed": 25,
+  "lost": 4
+ },
+ "20261229_092749": {
+  "frames": 18,
+  "right": 17,
+  "wrong": 0,
+  "missed": 1,
+  "lost": 0
+ },
+ "20261229_093008": {
+  "frames": 100,
+  "right": 87,
+  "wrong": 6,
+  "missed": 7,
+  "lost": 1
+ },
+ "20261229_093512": {
+  "frames": 21,
+  "right": 18,
+  "wrong": 0,
+  "missed": 3,
+  "lost": 0
+ },
+ "20261229_093730": {
+  "frames": 49,
+  "right": 36,
+  "wrong": 5,
+  "missed": 8,
+  "lost": 2
+ },
+ "20261229_094515": {
+  "frames": 104,
+  "right": 98,
+  "wrong": 5,
+  "missed": 1,
+  "lost": 0
+ },
+ "20261229_095256": {
+  "frames": 100,
+  "right": 89,
+  "wrong": 6,
+  "missed": 5,
+  "lost": 0
+ }
+}
