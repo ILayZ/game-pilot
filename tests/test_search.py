@@ -106,3 +106,40 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(self.f.place, 273)
         self.assertEqual(self.f.search, 4)
         self.assertFalse(self.f.search_events)
+
+    def test_motion_uses_normal_loss_threshold(self):
+        for case in ("deadline", "budget", "dark", "black", "reach", "after", "dodge"):
+            with self.subTest(case=case):
+                self.setUp()
+                f = self.f
+                f.route.matcher.pairs = lambda *_: None
+                if case == "budget":
+                    f.search = 18
+                self.propose()
+                if case == "deadline":
+                    f.ordinary.deadline = .8
+                self.locate.return_value = Fix(283, 24, -PROBE_TURN, 1)
+                f.step(self.b, .6)
+                self.locate.return_value = None
+                frame = self.b
+                if case == "dark":
+                    frame = np.zeros_like(self.b)
+                elif case == "black":
+                    f.route.now = (None, None)
+                elif case == "reach":
+                    f.route.nodes[283].tap = "e"
+                    f.route.matcher.prompts = lambda _: True
+                    f.route.matcher.prompted = lambda *_: False
+                    f.route.matcher.compare = lambda *_: None
+                elif case == "after":
+                    f.route.nodes[283].after = 4
+                elif case == "dodge":
+                    f.dodge_until, f.dodge = 2.3, "a"
+                for t in (1., 1.6, 2.2, 2.4):
+                    f.step(frame, t)
+                self.assertFalse(f.lost)
+                self.assertGreaterEqual(f.place, 283)
+                self.assertEqual(f.search, int(case in ("deadline", "budget")))
+                if case == "dark":
+                    f.step(frame, 7.2)
+                    self.assertEqual((f.place, f.search), (273, 4))
