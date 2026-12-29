@@ -251,9 +251,18 @@ def paired_report(records, config):
         if result is None:
             return None
         node = result.last_confirmed_node
+        count = result.breakers
+        ids = result.breaker_ids
+        known_count = type(count) is int and 0 <= count <= 3
+        known_ids = (known_count and isinstance(ids,(tuple,list))
+                     and all(isinstance(x,str) and x in ("breaker_1","breaker_2","breaker_3") for x in ids)
+                     and len(ids) == len(set(ids)) == count)
         return dict(outcome=result.outcome, mission_completed=result.mission_completed,
-                    last_confirmed_node=node if type(node) is int and node >= 0 else None)
+                    last_confirmed_node=node if type(node) is int and node >= 0 else None,
+                    reported_breaker_count=count if known_count else None,
+                    confirmed_breaker_ids=sorted(ids) if known_ids else None)
 
+    breaker_progress=Counter()
     for i in range(config.pairs):
         slots = (2*i, 2*i+1)
         order = "".join(config.order[j] for j in slots)
@@ -281,6 +290,11 @@ def paired_report(records, config):
         progress["unknown" if n is None or m is None else "A_higher" if n>m
                  else "B_higher" if m>n else "tie"] += 1
         pair["B_minus_A_confirmed_node"] = None if n is None or m is None else m-n
+        ids_a,ids_b=a["confirmed_breaker_ids"],b["confirmed_breaker_ids"]
+        delta=None if ids_a is None or ids_b is None else len(ids_b)-len(ids_a)
+        pair["B_minus_A_confirmed_breakers"]=delta
+        breaker_progress["unknown" if delta is None else "A_higher" if delta<0
+                         else "B_higher" if delta>0 else "tie"] += 1
     count = sum(x["complete"] for x in pairs)
     return dict(planned_pairs=config.pairs, complete_pairs=count,
                 incomplete_pairs=config.pairs-count, by_order=orders, pairs=pairs,
@@ -288,6 +302,7 @@ def paired_report(records, config):
                 mission=dict({k:mission[k] for k in ("both","A_only","B_only","neither","unknown")},
                              B_minus_A_bounds=[lower/count,upper/count] if count else None),
                 progress={k:progress[k] for k in ("A_higher","B_higher","tie","unknown")},
+                breaker_progress={k:breaker_progress[k] for k in ("A_higher","B_higher","tie","unknown")},
                 outcomes=[dict(A=a,B=b,n=n) for (a,b),n in sorted(outcomes.items())],
                 interpretation="Описательные пары, не независимые выборки; границы учитывают неизвестные исходы, не являются ДИ. Победитель не объявляется.")
 
@@ -399,7 +414,13 @@ def run(root, config, backend, *, fingerprint=None, between_stop=lambda:False, t
             if streak>=3:
                 reason="three_disruptions"
                 break
-            _check_manifest(stored,_manifest(config,fingerprint()))
+            try:
+                _check_manifest(stored,_manifest(config,fingerprint()))
+            except (ValueError,OSError):
+                # Previously finished slots remain reportable if inputs change
+                # between attempts. The next slot never launches.
+                reason="provenance_changed"
+                break
             arm=config.order[slot]
             sequence=len(records)+1
             folder=root/"pending"/f"{sequence:06d}"
@@ -542,7 +563,8 @@ def classify(rows,rc,forced=None):
             known_incomplete=True
         elif row.get("complete") is True:
             completed=True
-    if completed and (forced=="stuck" or end and (end.get("over") is True or end.get("lost") is True or end.get("unresolved"))):
+    if completed and (forced=="stuck" or "interaction_failed" in events
+                      or end and (end.get("over") is True or end.get("lost") is True or end.get("unresolved"))):
         return AttemptResult("program_failed",paused=True,reason="ambiguous_completion")
     if forced=="stuck":
         outcome="stuck"

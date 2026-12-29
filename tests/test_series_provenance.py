@@ -249,6 +249,33 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "result receipt: fingerprint mismatch"):
             series.read_report(self.out)
 
+    def test_pair_breaker_comparison_requires_consistent_ids(self):
+        backend=Backend()
+        results=iter([
+            series.AttemptResult("caught",paused=True,breakers=0),
+            series.AttemptResult("caught",paused=True,breakers=1,breaker_ids=("breaker_1",)),
+            series.AttemptResult("time_limit",paused=True,breakers=2,breaker_ids=("breaker_1",)),
+            series.AttemptResult("time_limit",paused=True,breakers=1,breaker_ids=("breaker_1",))
+        ])
+        backend.run_attempt=lambda *_:next(results)
+        report=self.run_series(backend)["paired"]
+        self.assertEqual(report["breaker_progress"]["B_higher"],1)
+        self.assertEqual(report["breaker_progress"]["unknown"],1)
+        self.assertIsNone(report["pairs"][1]["B"]["confirmed_breaker_ids"])
+        self.assertEqual(report["pairs"][0]["B_minus_A_confirmed_breakers"],1)
+
+    def test_mutation_between_attempts_preserves_prior_slot_and_summary(self):
+        backend=Backend()
+        def between():
+            if backend.calls:
+                (self.route/"route.json").write_text("[{}]", encoding="utf-8")
+            return False
+        result=self.run_series(backend,between_stop=between)
+        self.assertEqual(result["reason"],"provenance_changed")
+        self.assertEqual(result["completed_slots"],1)
+        self.assertEqual(len(backend.calls),1)
+        self.assertEqual(series.read_report(self.out)["completed_slots"],1)
+
     def test_simultaneous_caught_and_complete_is_not_a_valid_success(self):
         rows = [dict(event="start", t=0), dict(event="mission", t=1, complete=True),
                 dict(event="route_end", t=2, over=True), dict(event="series_end", t=3, paused=True)]
