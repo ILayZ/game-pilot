@@ -15,6 +15,8 @@ import time
 import cv2
 import numpy as np
 
+from bot.series_provenance import SCHEMA, capture, digest
+
 ROOT = Path(__file__).resolve().parent
 VALID = {"mission_completed", "interaction_failed", "hide_failed", "unresolved", "caught", "route_lost", "route_done", "time_limit", "stuck"}
 NOT_FOUND = "место на маршруте не найдено"      # play.py: дорогу не нашли ни разу, route_end при этом нет
@@ -89,7 +91,7 @@ class AttemptResult:
     breaker_ids: tuple | list = ()
     last_place: float | None = None
     last_confirmed_node: int | None = None
-    mission_completed: bool = False
+    mission_completed: bool | None = None
 
     def __post_init__(self):
         if self.outcome not in VALID | DISRUPTED:
@@ -135,31 +137,93 @@ def locked(root):
         yield
 
 
-def _receipt(folder, config):
+def _manifest(config, provenance):
+    if not isinstance(provenance, dict) or provenance.get("schema") != SCHEMA:
+        raise ValueError("manifest: unsupported fingerprint schema")
+    required = {"schema", "code", "route", "model", "templates", "settings", "runtime"}
+    if not required <= provenance.keys():
+        raise ValueError("manifest: incomplete fingerprint")
+    data = dict(config.as_json(), version=SCHEMA, provenance=provenance)
+    return dict(data, fingerprint=digest(data))
+
+
+def _validate_manifest(data):
+    if not isinstance(data, dict) or data.get("version") != SCHEMA:
+        raise ValueError("legacy manifest: версия не подтверждает входные данные; сохраните папку, начните новую серию")
+    try:
+        config = Config(tuple(data["a"]), tuple(data["b"]), data["pairs"],
+                        data["minutes"], data["route"])
+        expected = _manifest(config, data["provenance"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("manifest: invalid schema") from exc
+    if data != expected:
+        raise ValueError("manifest: fingerprint mismatch")
+    return config
+
+
+def _check_manifest(stored, current):
+    _validate_manifest(stored)
+    if stored == current:
+        return
+    changes = [k for k in sorted(stored["provenance"].keys() | current["provenance"].keys())
+               if stored["provenance"].get(k) != current["provenance"].get(k)]
+    if not changes:
+        changes = ["series settings"]
+    raise ValueError("Несовместимое возобновление (manifest): изменено " + ", ".join(changes))
+
+
+def _receipt(folder, config, fingerprint):
     row=read_json(folder/"attempt.json")
-    if (row.get("version")!=1 or type(row.get("slot")) is not int
+    if (not isinstance(row, dict) or row.get("version")!=SCHEMA
+            or row.get("fingerprint")!=fingerprint
+            or type(row.get("slot")) is not int
             or not 0 <= row["slot"] < len(config.order)
             or row.get("arm") != config.order[row["slot"]]
             or type(row.get("sequence")) is not int or row["sequence"] < 1
             or folder.name != f'{row["sequence"]:06d}'):
-        raise ValueError(f"Некорректная попытка: {folder.name}")
+        raise ValueError(f"attempt receipt: некорректная попытка {folder.name}")
     return row
 
 
-def _finish(folder, result, root):
-    atomic_json(folder/"result.json",asdict(result))
+def _result_json(result, row):
+    data = dict(asdict(result), receipt=row)
+    return dict(data, result_sha256=digest(data))
+
+
+def _read_result(folder, row):
+    data = read_json(folder/"result.json")
+    if not isinstance(data, dict) or data.get("receipt") != row:
+        raise ValueError("result receipt: результат не принадлежит попытке")
+    payload = {k:v for k,v in data.items() if k != "result_sha256"}
+    if data.get("result_sha256") != digest(payload):
+        raise ValueError("result receipt: fingerprint mismatch")
+    result = AttemptResult(**{k:v for k,v in payload.items() if k != "receipt"})
+    if _ambiguous_completion(result):
+        raise ValueError("result receipt: contradictory mission completion")
+    return result
+
+
+def _ambiguous_completion(result):
+    flag = result.mission_completed
+    return ((flag is not None and type(flag) is not bool)
+            or (result.outcome == "mission_completed" and flag is not True)
+            or (result.outcome != "mission_completed" and flag is True))
+
+
+def _finish(folder, result, root, row):
     target=root/("valid" if result.outcome in VALID else "disrupted")/folder.name
     if target.exists():
         raise ValueError("Повтор результата попытки")
+    atomic_json(folder/"result.json",_result_json(result, row))
     folder.rename(target)
 
 
-def _records(root, config):
+def _records(root, config, fingerprint):
     rows=[]
     for category in ("valid","disrupted"):
         for folder in sorted((root/category).iterdir()):
-            row=_receipt(folder,config)
-            result=AttemptResult(**read_json(folder/"result.json"))
+            row=_receipt(folder, config, fingerprint)
+            result=_read_result(folder, row)
             if (category=="valid") != (result.outcome in VALID):
                 raise ValueError("Попытка в неверной категории")
             rows.append((row,result))
@@ -175,6 +239,72 @@ def _records(root, config):
     return rows,slot
 
 
+def paired_report(records, config):
+    """Only compatible, valid attempts consume slots. Unknown is never zero."""
+    valid = {row["slot"]: result for row, result in records if result.outcome in VALID}
+    technical = Counter(r.outcome for _,r in records if r.outcome in DISRUPTED)
+    pairs, mission, progress, outcomes = [], Counter(), Counter(), Counter()
+    orders = {order: {"planned": 0, "complete": 0, "incomplete": 0} for order in ("AB","BA")}
+    lower = upper = 0
+
+    def side(result):
+        if result is None:
+            return None
+        node = result.last_confirmed_node
+        return dict(outcome=result.outcome, mission_completed=result.mission_completed,
+                    last_confirmed_node=node if type(node) is int and node >= 0 else None)
+
+    for i in range(config.pairs):
+        slots = (2*i, 2*i+1)
+        order = "".join(config.order[j] for j in slots)
+        ab = {arm: side(valid.get(slot)) for arm,slot in zip(order,slots)}
+        a,b = ab["A"],ab["B"]
+        complete = a is not None and b is not None
+        pair = dict(pair=i+1, order=order, complete=complete, **ab,
+                    technical_attempts=[dict(arm=row["arm"], outcome=result.outcome, reason=result.reason)
+                                        for row,result in records
+                                        if row["slot"] in slots and result.outcome in DISRUPTED])
+        pairs.append(pair)
+        orders[order]["planned"] += 1
+        orders[order]["complete" if complete else "incomplete"] += 1
+        if not complete:
+            continue
+        outcomes[(a["outcome"],b["outcome"])] += 1
+        x,y = a["mission_completed"],b["mission_completed"]
+        label = ("unknown" if x is None or y is None else "both" if x and y else
+                 "A_only" if x else "B_only" if y else "neither")
+        mission[label] += 1
+        # Sharp descriptive missingness bounds, not a sampling confidence interval.
+        lower += (0 if y is None else int(y)) - (1 if x is None else int(x))
+        upper += (1 if y is None else int(y)) - (0 if x is None else int(x))
+        n,m = a["last_confirmed_node"],b["last_confirmed_node"]
+        progress["unknown" if n is None or m is None else "A_higher" if n>m
+                 else "B_higher" if m>n else "tie"] += 1
+        pair["B_minus_A_confirmed_node"] = None if n is None or m is None else m-n
+    count = sum(x["complete"] for x in pairs)
+    return dict(planned_pairs=config.pairs, complete_pairs=count,
+                incomplete_pairs=config.pairs-count, by_order=orders, pairs=pairs,
+                technical_attempts=sum(technical.values()), technical_outcomes=dict(sorted(technical.items())),
+                mission=dict({k:mission[k] for k in ("both","A_only","B_only","neither","unknown")},
+                             B_minus_A_bounds=[lower/count,upper/count] if count else None),
+                progress={k:progress[k] for k in ("A_higher","B_higher","tie","unknown")},
+                outcomes=[dict(A=a,B=b,n=n) for (a,b),n in sorted(outcomes.items())],
+                interpretation="Описательные пары, не независимые выборки; границы учитывают неизвестные исходы, не являются ДИ. Победитель не объявляется.")
+
+
+def read_report(root):
+    """Rebuild from private receipts; no backend, no writes, no current input reads."""
+    root = Path(root)
+    manifest = read_json(root/"series.json")
+    config = _validate_manifest(manifest)
+    records, slot = _records(root, config, manifest["fingerprint"])
+    return dict(fingerprint=manifest["fingerprint"], completed_slots=slot,
+                total_slots=len(config.order), paired=paired_report(records,config),
+                pending=len([p for p in (root/"pending").iterdir()
+                             if not p.name.endswith(".preparing")]),
+                summary=summarize([(row["arm"],r) for row,r in records]))
+
+
 def summarize(rows):
     report={}
     for arm in ("A","B"):
@@ -187,56 +317,76 @@ def summarize(rows):
                          median_seconds=median("seconds"),median_furthest_node=median("furthest_node"),
                          median_breakers=median("breakers"),breaker_counts=[r.breakers for r in samples],
                          breaker_ids=dict(Counter(b for r in samples for b in set(r.breaker_ids))))
-    a,b=report["A"],report["B"]
-    def close(name,minimum):
-        x,y=a[name],b[name]
-        return x is None or y is None or abs(x-y) <= max(minimum,.1*max(abs(x),abs(y)))
-    result_close=(close("median_seconds",10.) and close("median_furthest_node",10.)
-                  and close("median_breakers",.5)
-                  and abs(a["outcomes"].get("route_done",0)-b["outcomes"].get("route_done",0))<=1)
-    report["interpretation"]=("Разницы не видно (мало попыток или близкие результаты)."
-                              if min(a["n"],b["n"]) < 5 or result_close else
-                              "Видно описательное различие; статистическая надёжность не доказана.")
+    report["interpretation"]="Медианы описательны; вывод только из подтверждённых пар, победитель не объявляется."
     return report
 
 
-def run(root, config, backend, *, between_stop=lambda:False, time_over=lambda:False,
+def run(root, config, backend, *, fingerprint=None, between_stop=lambda:False, time_over=lambda:False,
         reset_retries=False):
-    """Resume exact slot order; only validated outcomes consume a slot."""
+    """Resume exact slot order and identical inputs; only valid outcomes consume a slot."""
+    fingerprint = fingerprint or (lambda: capture(ROOT,config))
     root=Path(root)
     root.mkdir(parents=True,exist_ok=True)
     with locked(root):
         manifest=root/"series.json"
         if manifest.exists():
-            if read_json(manifest)!=config.as_json():
-                raise ValueError("Параметры существующей серии изменены")
+            stored=read_json(manifest)
+            _validate_manifest(stored)  # legacy fails before reading private inputs
+            current=_manifest(config,fingerprint())
+            _check_manifest(stored,current)
         else:
-            atomic_json(manifest,config.as_json())
+            # Never silently adopt old attempts after a deleted manifest.
+            unexpected = [p for p in root.iterdir()
+                          if p.name not in ("series.lock","series.json.tmp")
+                          and not (p.is_file() and p.name.startswith("abandoned-manifest.")
+                                   and p.name.endswith(".tmp"))]
+            if unexpected:
+                raise ValueError("manifest отсутствует; существующие данные не изменены")
+            stored=_manifest(config,fingerprint())
+            tmp=manifest.with_suffix(".json.tmp")
+            if tmp.exists():
+                tmp.rename(root/("abandoned-manifest."+str(time.time_ns())+".tmp"))
+            atomic_json(manifest,stored)
+        token=stored["fingerprint"]
         for part in ("pending","valid","disrupted"):
             (root/part).mkdir(exist_ok=True)
+        records,slot=_records(root,config,token)
+        pending=[]
+        preparing=[]
         for folder in sorted((root/"pending").iterdir()):
             if folder.name.startswith(".") and folder.name.endswith(".preparing"):
-                abandoned=root/"abandoned-preparations"
-                abandoned.mkdir(exist_ok=True)
-                folder.rename(abandoned/(folder.name+"."+str(time.time_ns())))
-                continue  # no child can start before atomic rename
-            _receipt(folder,config)
+                preparing.append(folder)
+            else:
+                pending.append((folder,_receipt(folder,config,token)))
+        if len(pending)>1:
+            raise ValueError("attempt receipt: ambiguous pending attempts")
+        # Validate before recovering or moving anything.
+        recovered_pause=True
+        for folder,row in pending:
+            if row["slot"]!=slot or row["sequence"]!=len(records)+1:
+                raise ValueError("attempt receipt: unexpected pending slot")
+            saved=(folder/"result.json").exists()
+            if saved:
+                result=_read_result(folder,row)
             if not backend.recover_pending(folder):
                 raise RuntimeError("Предыдущий процесс ещё работает; новая попытка не начата")
-            if (folder/"result.json").exists():
-                result=AttemptResult(**read_json(folder/"result.json"))
-            else:
-                result=AttemptResult("interrupted",reason="runner_interrupted")
-            _finish(folder,result,root)
-        records,slot=_records(root,config)
+            recovered_pause=backend.ensure_paused()
+            if not saved:
+                result=AttemptResult("interrupted",reason="runner_interrupted",paused=recovered_pause)
+            _finish(folder,result,root,row)
+        for folder in preparing:
+            abandoned=root/"abandoned-preparations"
+            abandoned.mkdir(exist_ok=True)
+            folder.rename(abandoned/(folder.name+"."+str(time.time_ns())))
+        records,slot=_records(root,config,token)
         streak=0
         if not reset_retries:
             for _,r in reversed(records):
                 if r.outcome in VALID or r.outcome=="f9":
                     break
                 streak+=1
-        reason="complete"
-        while slot < len(config.order):
+        reason="complete" if recovered_pause else "pause_unverified"
+        while recovered_pause and slot < len(config.order):
             if backend.stop_requested():
                 reason="f9"
                 break
@@ -249,15 +399,19 @@ def run(root, config, backend, *, between_stop=lambda:False, time_over=lambda:Fa
             if streak>=3:
                 reason="three_disruptions"
                 break
+            _check_manifest(stored,_manifest(config,fingerprint()))
             arm=config.order[slot]
             sequence=len(records)+1
             folder=root/"pending"/f"{sequence:06d}"
             preparing=folder.with_name("."+folder.name+".preparing")
             preparing.mkdir()
-            row=dict(version=1,sequence=sequence,slot=slot,arm=arm)
+            row=dict(version=SCHEMA,sequence=sequence,slot=slot,arm=arm,fingerprint=token)
             atomic_json(preparing/"attempt.json",row)
             preparing.rename(folder)
             try:
+                if hasattr(backend,"prepare_attempt"):
+                    backend.prepare_attempt(folder,stored["provenance"])
+                _check_manifest(stored,_manifest(config,fingerprint()))
                 result=backend.run_attempt(folder,config.a if arm=="A" else config.b,config.minutes)
             except Exception:
                 # The live backend owns process cleanup even on exceptions.
@@ -268,7 +422,21 @@ def run(root, config, backend, *, between_stop=lambda:False, time_over=lambda:Fa
                     result=replace(result,outcome="pause_failed",reason=result.outcome,paused=False)
                 else:
                     result=replace(result,paused=True)
-            _finish(folder,result,root)
+            changed=False
+            try:
+                _check_manifest(stored,_manifest(config,fingerprint()))
+            except (ValueError,OSError):
+                changed=True
+                atomic_json(folder/"unverified-result.json",asdict(result))
+                result=AttemptResult("program_failed",reason="provenance_changed",paused=result.paused)
+            if _ambiguous_completion(result):
+                atomic_json(folder/"unverified-result.json",asdict(result))
+                if result.outcome in DISRUPTED:
+                    # Preserve the actual technical stop, never promote it.
+                    result=replace(result,mission_completed=None)
+                else:
+                    result=AttemptResult("program_failed",reason="ambiguous_completion",paused=result.paused)
+            _finish(folder,result,root,row)
             records.append((row,result))
             if result.outcome in VALID:
                 slot+=1
@@ -276,16 +444,21 @@ def run(root, config, backend, *, between_stop=lambda:False, time_over=lambda:Fa
             else:
                 streak+=1
             print(f"Попытка {sequence}, {arm}: {result.outcome}",flush=True)
+            if changed:
+                reason="provenance_changed"
+                break
             if result.outcome=="f9" or backend.stop_requested():
                 reason="f9"
                 break
             if not result.paused:
                 reason="pause_unverified"
                 break
-        if not backend.ensure_paused() and reason!="pause_unverified":
+        paused=backend.ensure_paused()
+        if not paused and reason not in ("pause_unverified", "provenance_changed"):
             reason="pause_unverified"
-        result=dict(reason=reason,completed_slots=slot,total_slots=len(config.order),
-                    disruptions=sum(r.outcome not in VALID for _,r in records),
+        result=dict(reason=reason,paused=paused,completed_slots=slot,total_slots=len(config.order),
+                    fingerprint=token,disruptions=sum(r.outcome not in VALID for _,r in records),
+                    paired=paired_report(records,config),
                     summary=summarize([(row["arm"],r) for row,r in records]))
         atomic_json(root/"summary.json",result)
         return result
@@ -355,10 +528,22 @@ def classify(rows,rc,forced=None):
     events=[r.get("event") for r in rows]
     if events.count("start")!=1 or events.count("series_end")!=1 or events.count("route_end")>1:
         return AttemptResult("program_failed",paused=True,reason="ambiguous_journal")
-    mission=[r for r in rows if r.get("event")=="mission"]
-    if end and isinstance(end.get("mission"),dict):
-        mission.append(end["mission"])
-    completed=any(r.get("complete") is True for r in mission)
+    mission=[]
+    for row in rows:
+        if row.get("event")=="mission":
+            mission.append(row)
+        elif row is end and isinstance(row.get("mission"),dict):
+            mission.append(row["mission"])
+    completed=known_incomplete=False
+    for row in mission:
+        if row.get("complete") is False:
+            if completed:
+                return AttemptResult("program_failed",paused=True,reason="ambiguous_completion")
+            known_incomplete=True
+        elif row.get("complete") is True:
+            completed=True
+    if completed and (forced=="stuck" or end and (end.get("over") is True or end.get("lost") is True or end.get("unresolved"))):
+        return AttemptResult("program_failed",paused=True,reason="ambiguous_completion")
     if forced=="stuck":
         outcome="stuck"
     elif end and end.get("over") is True:
@@ -397,7 +582,7 @@ def classify(rows,rc,forced=None):
     elapsed=max(0.,float(finish)-float(start["t"]))
     return AttemptResult(outcome,elapsed,max(nodes) if nodes else None,
                          int(max(breakers)) if breakers else None,paused=True,breaker_ids=ids,
-                         last_place=nodes[-1] if nodes else None, mission_completed=completed,
+                         last_place=nodes[-1] if nodes else None, mission_completed=True if completed else False if known_incomplete else None,
                          last_confirmed_node=confirmed[-1] if confirmed else None)
 
 
@@ -425,6 +610,7 @@ def normalize_arms(argv):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report",type=Path,help="только чтение сохранённой серии; без игры")
     parser.add_argument("--a",default="")
     parser.add_argument("--b",default="--alarm-hide")
     parser.add_argument("--pairs",type=int,default=10)
@@ -434,6 +620,12 @@ def main():
     parser.add_argument("--until",help="не начинать попытки после ближайших ЧЧ:ММ")
     parser.add_argument("--reset-retries",action="store_true",help="после ручной проверки разрешить ещё до трёх срывов")
     args=parser.parse_args(normalize_arms(sys.argv[1:]))
+    if args.report:
+        try:
+            print(json.dumps(read_report(args.report), ensure_ascii=False, indent=2))
+        except (ValueError,OSError,RuntimeError,TypeError) as exc:
+            raise SystemExit(str(exc))
+        return
     try:
         config=Config(arm_flags(args.a),arm_flags(args.b),args.pairs,args.minutes,args.route)
         cutoff=until(args.until,datetime.now()) if args.until else None
@@ -447,7 +639,7 @@ def main():
     from bot.series_live import LiveBackend
     print("Серия:",folder,"F9 — остановка; runs/stop — между попытками.",flush=True)
     try:
-        result=run(folder,config,LiveBackend(ROOT,args.route),between_stop=lambda:(ROOT/"runs"/"stop").exists(),
+        result=run(folder,config,LiveBackend(ROOT,args.route),fingerprint=lambda:capture(ROOT,config),between_stop=lambda:(ROOT/"runs"/"stop").exists(),
                    time_over=lambda: cutoff is not None and datetime.now()>=cutoff,
                    reset_retries=args.reset_retries)
     except (ValueError,RuntimeError) as exc:

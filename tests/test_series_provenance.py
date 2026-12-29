@@ -173,12 +173,90 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(report["mission"]["B_minus_A_bounds"], [0.5, 1.0])
         self.assertEqual(series.read_report(self.out)["paired"], report)
 
+    def test_model_bytes_and_manifest_tamper_rejected(self):
+        model = self.games / "fnaf_enemies.onnx"
+        model.write_bytes(b"synthetic A")
+        self.run_series(between_stop=lambda: True)
+        path = self.out / "series.json"
+        receipt = series.read_json(path)
+        self.assertEqual(receipt["provenance"]["model"]["state"], "present")
+        model.write_bytes(b"synthetic B")
+        with self.assertRaisesRegex(ValueError, "model"):
+            self.run_series()
+        model.write_bytes(b"synthetic A")
+        receipt["provenance"]["code"]["dirty"] = True
+        series.atomic_json(path, receipt)
+        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+            self.run_series()
+
+    def test_abandoned_preparation_and_result_written_before_rename(self):
+        self.run_series(between_stop=lambda: True)
+        manifest = series.read_json(self.out / "series.json")
+        preparing = self.out / "pending" / ".000001.preparing"
+        preparing.mkdir()
+        (preparing / "unfinished").write_bytes(b"recover me")
+        pending = self.out / "pending" / "000001"
+        pending.mkdir()
+        row = dict(version=2, slot=0, sequence=1, arm="A", fingerprint=manifest["fingerprint"])
+        series.atomic_json(pending / "attempt.json", row)
+        series.atomic_json(pending / "result.json", series._result_json(
+            series.AttemptResult("caught", paused=True, mission_completed=False), row))
+        backend = Backend()
+        result = self.run_series(backend, between_stop=lambda: True)
+        self.assertEqual(result["completed_slots"], 1)
+        self.assertEqual(backend.calls, [])
+        self.assertTrue((self.out / "valid" / "000001" / "result.json").exists())
+        self.assertEqual(len(list((self.out / "abandoned-preparations").iterdir())), 1)
+
+    def test_report_command_reads_without_game_and_leaves_files_unchanged(self):
+        import sys
+        self.run_series(between_stop=lambda: True)
+        before = {p.relative_to(self.out): p.read_bytes() for p in self.out.rglob("*") if p.is_file()}
+        output = subprocess.check_output([sys.executable, "-X", "utf8", str(series.ROOT / "series.py"),
+                                          "--report", str(self.out)])
+        self.assertEqual(json.loads(output)["paired"]["incomplete_pairs"], 2)
+        after = {p.relative_to(self.out): p.read_bytes() for p in self.out.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+
+    def test_startup_orphan_manifest_is_preserved(self):
+        self.out.mkdir()
+        (self.out / "series.json.tmp").write_bytes(b"partial manifest")
+        (self.out / "abandoned-manifest.123.tmp").write_bytes(b"earlier crash")
+        self.run_series(between_stop=lambda: True)
+        self.assertEqual(len(list(self.out.glob("abandoned-manifest.*.tmp"))), 2)
+        self.assertTrue((self.out / "series.json").exists())
+
+    def test_pending_recovery_without_pause_stops(self):
+        self.run_series(between_stop=lambda: True)
+        manifest = series.read_json(self.out / "series.json")
+        pending = self.out / "pending" / "000001"
+        pending.mkdir()
+        series.atomic_json(pending / "attempt.json", dict(version=2, slot=0, sequence=1, arm="A",
+                                                           fingerprint=manifest["fingerprint"]))
+        backend = Backend()
+        backend.ensure_paused = lambda: False
+        result = self.run_series(backend)
+        self.assertEqual(result["reason"], "pause_unverified")
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(result["completed_slots"], 0)
+
+    def test_changed_result_payload_rejected(self):
+        self.run_series()
+        path = self.out / "valid" / "000001" / "result.json"
+        value = series.read_json(path)
+        value["last_confirmed_node"] = 99
+        series.atomic_json(path, value)
+        with self.assertRaisesRegex(ValueError, "result receipt: fingerprint mismatch"):
+            series.read_report(self.out)
+
     def test_simultaneous_caught_and_complete_is_not_a_valid_success(self):
         rows = [dict(event="start", t=0), dict(event="mission", t=1, complete=True),
                 dict(event="route_end", t=2, over=True), dict(event="series_end", t=3, paused=True)]
         result = series.classify(rows, 0)
         self.assertEqual(result.outcome, "program_failed")
         self.assertIsNot(result.mission_completed, True)
+        rows[2] = dict(event="mission", t=2, complete=False)
+        self.assertEqual(series.classify(rows, 0).outcome, "program_failed")
 
 
 if __name__ == "__main__":
