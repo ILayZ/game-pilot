@@ -169,6 +169,13 @@ class WarningTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyse_run(m,r)
 
+    def test_invisible_encounter_at_source_cannot_establish_false_retreat(self):
+        m,r=fixture([encounter("g","monty",start=1.,end=2.1,caught=None,visible=[])],
+            [(1,2.,2.2,[],[("chica",BOX,None)])],[(1,2.,"chica",True)])
+        out=analyse_run(m,r)["retreats"]["chica"]
+        self.assertEqual(out.get("false_retreats",0),0)
+        self.assertEqual(out["unattributed_retreats"],1)
+
     def test_unknown_actor_does_not_inflate_false_retreats(self):
         m,r=fixture([encounter("x","other")],
             [(1,2.,2.2,[("x",BOX)],[("chica",BOX,None)])],
