@@ -737,9 +737,10 @@ class Follower:
         self.turn_velocity = 0.0
         self._end_candidate("interrupted")
         self.ordinary = None
-        self.relock, self.fallback = self.relock or self.fallback, None
         tentative = self.relock is not None
-        previous = self.recovery or (self.relock.recovery if tentative else None)
+        # A motion backup widens the recovery corridor without invalidating the heading.
+        backup, self.fallback = self.relock or self.fallback, None
+        previous = self.recovery or (backup.recovery if backup else None)
         self.recovery, self.relock = Recovery(self.place, previous), None
         self.end_view = None
         self._finish_hold(now)
