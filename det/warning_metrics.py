@@ -320,11 +320,13 @@ def analyse_run(manifest, review, score=.4):
             audits[kind]["failed_starts" if dispatch and dispatch.get("ok") is False else "unconfirmed_starts"]+=1
         elif matched is not None and dispatch["t"]<encounters[matched]["end"]:
             audits[kind]["true_retreats"]+=1
-        elif selected_valid and known and record and not labels[record[0]["source_frame"]] and not any(
-                enc["start"]<=dispatch["t"]<enc["end"] for enc in encounters.values()):
+        elif (selected_valid and known and record and within(at,reviewed)
+              and not labels[record[0]["source_frame"]] and not any(
+                  enc["start"]<=moment<enc["end"] for enc in encounters.values()
+                  for moment in (at,frames[record[0]["source_frame"]]["t"],dispatch["t"]))):
             # Empty, independently labelled source frame AND no encounter at
-            # dispatch. A wrong class/box during another real encounter is
-            # unattributed, not automatically a false escape.
+            # capture or dispatch. A real but invisible threat may already be
+            # gone by dispatch; the false-retreat classification must abstain.
             audits[kind]["false_retreats"]+=1
         else:
             audits[kind]["unattributed_retreats"]+=1
