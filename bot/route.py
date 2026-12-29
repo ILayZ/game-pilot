@@ -378,7 +378,6 @@ class RecoveryReturn:
     search: int
     heading_offset: float
     accepted: tuple
-    allow_motion: bool = False
 
 
 class InteractionHistory:
@@ -433,7 +432,7 @@ class Follower:
         self.over_node, self.over_until, self.excess = -1, 0.0, 0.0     # поворот, который проскочили; до какого времени отходим
         self.drift = None          # градусы: насколько снесло влево (дальнейший путь правее)
         self.back = 0.0            # до какого времени пятимся
-        self.recovery = self.relock = None
+        self.recovery = self.relock = self.fallback = None
         self.recovery_events = []
         self.ordinary, self.search_events = None, []
         self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
@@ -454,8 +453,7 @@ class Follower:
         h.skipped.update(i for i in range(node) if h.needs_input(i) and i not in h.pending)
 
     def _press(self, i, now):
-        if self.relock and self.relock.allow_motion:
-            self.relock = None
+        self.fallback = None
         h = self.history
         if self.success and h.tries.get(i, 0) >= TRIES:
             return self._fail(i)
@@ -516,8 +514,7 @@ class Follower:
 
     @property
     def smooth_path(self):
-        return (self.smooth and not self.smooth_suspended and not self.recovery
-                and (self.relock is None or self.relock.allow_motion))
+        return self.smooth and not self.smooth_suspended and not (self.recovery or self.relock)
 
     def reconcile_turn(self, command, segments, ok):
         """Replace an optimistically planned turn with successful actual input."""
@@ -580,6 +577,11 @@ class Follower:
         self.at = now
         if self.relock and now - self.relock.at > RECOVERY_RELOCK + SEARCH_AFTER:
             self.relock = None
+        # A strong pair allows ordinary movement, including shelter selection.
+        # Keep the backup only while a retry can still use the original budget.
+        if self.fallback and (now >= self.fallback.recovery.deadline
+                              or now - self.fallback.at > RECOVERY_RELOCK + 4 * SEARCH_AFTER):
+            self.fallback = None
         self.began = now if self.began is None else self.began
         self.black_at = min(self.black_at, now)
         self.dim = float(np.median(gray)) < DARK
@@ -609,6 +611,8 @@ class Follower:
             return Command(frozenset({self.dodge, "shift"}))
         tap = self.next_tap()
         self.fix = fix = self.route.locate(gray, self.place, min(BEHIND, int(self.place) - self.floor), min(AHEAD, tap - int(self.place)))
+        if self.fallback and fix and now - self.fallback.at >= RECOVERY_RELOCK:
+            self.fallback = None
         if self.relock:
             if fix:
                 self.relock.seen = now
@@ -625,9 +629,7 @@ class Follower:
                     return self._press(retry, now)
                 if now - self.relock.seen >= SEARCH_AFTER or now >= self.relock.recovery.deadline:
                     self._resume_recovery(now)
-                    return Command()
-                if not self.relock.allow_motion or self.place >= len(nodes) - END_NODES:
-                    return Command()
+                return Command()
         if self.route.now[1] is not None:
             self.black_at = now
         elif now - self.black_at < BLACK_WAIT:           # экран чёрный: стоим, пока что-то не станет видно
@@ -685,6 +687,9 @@ class Follower:
             error = nodes[fix.node].heading - self.heading
             aligned = abs(error) < SHARP
             self.place = min(self.place, float(fix.node))
+        elif self.fallback and not fix and self.place >= len(nodes) - END_NODES:
+            if now - self.seen_at <= SEARCH_AFTER * (4 if self._blind(index) else 1):
+                return Command()
         elif aligned and not self._waits_for_dark(gray, now):
             self.place += dt / STEP
         self.place = min(max(self.place, self.floor), tap, len(nodes) - 1.0)
@@ -697,6 +702,10 @@ class Follower:
             return self._press(tap, now)
         blind = self._blind(index)       # в темноте узнавать нечего: идём по памяти
         if now - self.seen_at > SEARCH_AFTER * (4 if blind else 1):
+            if self.fallback:
+                self.relock, self.fallback = self.fallback, None
+                self._resume_recovery(now)
+                return Command()
             self.search, self.back = 1, now + BACK_OFF
             self.look_at = self.back + SEARCH_WAIT
             return Command()
@@ -728,6 +737,7 @@ class Follower:
         self.turn_velocity = 0.0
         self._end_candidate("interrupted")
         self.ordinary = None
+        self.relock, self.fallback = self.relock or self.fallback, None
         tentative = self.relock is not None
         previous = self.recovery or (self.relock.recovery if tentative else None)
         self.recovery, self.relock = Recovery(self.place, previous), None
@@ -770,6 +780,7 @@ class Follower:
     def recover_after_hide(self, now):
         """A shelter changes the view; re-localize over GP-18's escape corridor."""
         self._end_candidate("interrupted")
+        self.relock, self.fallback = self.relock or self.fallback, None
         previous = self.recovery or (self.relock.recovery if self.relock else None)
         self.recovery, self.relock = Recovery(self.place, previous), None
         self.recovery.deadline = now + RECOVERY_LIMIT
@@ -1082,11 +1093,13 @@ class Follower:
                 self.ordinary = None
             # Сильному узнаванию при обычном поиске верим и без него: дальше бывает участок,
             # где узнавать нечего, и стоять там хуже, чем идти по памяти.
-            # A strong second observation permits motion, but the first was weak.
-            strong = ordinary and fix.points >= RECOVERY_STRONG
-            if accepted and (len(accepted) == 2 or not strong):
+            if ordinary and fix.points >= RECOVERY_STRONG:
+                if accepted and len(accepted) == 2 and self.search < SEARCH_TURNS:
+                    self.fallback = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
+                                                   self.heading - heading, accepted)
+            elif accepted:
                 self.relock = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
-                                             self.heading - heading, accepted, allow_motion=strong)
+                                             self.heading - heading, accepted)
             self.place, self.heading = float(fix.node), heading
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
