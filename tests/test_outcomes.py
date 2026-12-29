@@ -3,9 +3,9 @@ import unittest
 import series
 
 
-def result(*events, reason="session_end"):
+def result(*events, reason="session_end", finished=True):
     rows = [dict(event="start", t=0), *events,
-            dict(event="series_end", t=10, paused=True, finished=True, reason=reason)]
+            dict(event="series_end", t=10, paused=True, finished=finished, reason=reason)]
     return series.classify([json.loads(s) for s in map(json.dumps, rows)], 0)
 
 
@@ -31,6 +31,14 @@ class Outcomes(unittest.TestCase):
         self.assertEqual((r.outcome, r.furthest_node, r.last_place, r.last_confirmed_node),
                          ("time_limit", 827, 3, 12))
         self.assertFalse(r.mission_completed)
+
+    def test_failed_shelter_does_not_end_the_attempt_by_itself(self):
+        failed, later = dict(event="hide_failed", t=1), dict(event="follow", t=9, place=500)
+        self.assertEqual(result(failed, later, reason="time_limit", finished=None).outcome, "time_limit")
+        self.assertEqual(result(failed, finished="exit_not_confirmed").outcome, "hide_failed")
+
+    def test_place_never_found_is_a_lost_route_not_a_program_failure(self):
+        self.assertEqual(result(finished="место на маршруте не найдено").outcome, "route_lost")
 
     def test_invalid(self):
         self.assertEqual(result(dict(event="route_end", done=True)).outcome, "program_failed")

@@ -17,6 +17,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 VALID = {"mission_completed", "interaction_failed", "hide_failed", "unresolved", "caught", "route_lost", "route_done", "time_limit", "stuck"}
+NOT_FOUND = "место на маршруте не найдено"      # play.py: дорогу не нашли ни разу, route_end при этом нет
 DISRUPTED = {"focus_lost", "f9", "reload_failed", "program_failed", "pause_failed", "interrupted"}
 BOOL_FLAGS = {"--alarm-hide", "--smooth", "--no-smooth", "--shelter-cameras", "--audio-alert",
               "--audio-cue", "--guard-avoid", "--record-failures", "--profile-loop"}
@@ -370,14 +371,16 @@ def classify(rows,rc,forced=None):
         outcome="route_lost"
     elif end and end.get("unresolved"):
         outcome="unresolved"
-    elif "hide_failed" in events and not (end and end.get("done")):
-        outcome="hide_failed"
     elif end:
         if end.get("done") is not True:
             return AttemptResult("program_failed",paused=True,reason="unknown_end")
         outcome="route_done"
     elif final.get("reason")=="time_limit":
         outcome="time_limit"
+    elif "hide_failed" in events:          # сбой укрытия закончил попытку, только если после него не играли дальше
+        outcome="hide_failed"
+    elif final.get("finished")==NOT_FOUND:
+        outcome="route_lost"
     else:
         return AttemptResult("program_failed",paused=True,reason="unknown_end")
     def numbers(rows,name):
