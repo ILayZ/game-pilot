@@ -88,7 +88,7 @@ class AttemptResult:
     breakers: int | None = None
     paused: bool = False
     reason: str | None = None
-    breaker_ids: tuple | list = ()
+    breaker_ids: tuple | list | None = None
     last_place: float | None = None
     last_confirmed_node: int | None = None
     mission_completed: bool | None = None
@@ -239,6 +239,54 @@ def _records(root, config, fingerprint):
     return rows,slot
 
 
+BREAKER_IDS = {"breaker_1", "breaker_2", "breaker_3"}
+
+
+def _reported_breaker_count(result):
+    count = result.breakers
+    return count if type(count) is int and 0 <= count <= len(BREAKER_IDS) else None
+
+
+def _confirmed_breaker_ids(result):
+    count,ids = _reported_breaker_count(result),result.breaker_ids
+    if (count is not None and isinstance(ids,(tuple,list))
+            and all(isinstance(x,str) and x in BREAKER_IDS for x in ids)
+            and len(ids) == len(set(ids)) == count):
+        return sorted(ids)
+    return None
+
+
+def _breaker_snapshots(mission):
+    """Validate each raw cumulative snapshot before any normalization.
+
+    Repeated identical (or increasing) snapshots from one attempt are normal.
+    Invalid/partial evidence never becomes a valid set by union, filtering or
+    truncation. A reported integer count is kept separately from corroborated
+    IDs; any inconsistent count history makes even that count unknown.
+    """
+    count=ids=None
+    bad_count=bad_ids=False
+    for row in mission:
+        raw_count,raw_ids=row.get("breakers"),row.get("ids")
+        valid_count=type(raw_count) is int and 0 <= raw_count <= len(BREAKER_IDS)
+        if not valid_count or (count is not None and raw_count<count):
+            bad_count=True
+        if valid_count:
+            count=raw_count
+        valid_ids=(valid_count and isinstance(raw_ids,list)
+                   and all(isinstance(x,str) and x in BREAKER_IDS for x in raw_ids)
+                   and len(raw_ids)==len(set(raw_ids))==raw_count)
+        if not valid_ids:
+            bad_ids=True
+        else:
+            current=set(raw_ids)  # safe only after validating the raw list
+            if ids is not None and not ids <= current:
+                bad_ids=True
+            ids=current
+    return (None if bad_count else count,
+            None if bad_count or bad_ids or ids is None else sorted(ids))
+
+
 def paired_report(records, config):
     """Only compatible, valid attempts consume slots. Unknown is never zero."""
     valid = {row["slot"]: result for row, result in records if result.outcome in VALID}
@@ -251,16 +299,10 @@ def paired_report(records, config):
         if result is None:
             return None
         node = result.last_confirmed_node
-        count = result.breakers
-        ids = result.breaker_ids
-        known_count = type(count) is int and 0 <= count <= 3
-        known_ids = (known_count and isinstance(ids,(tuple,list))
-                     and all(isinstance(x,str) and x in ("breaker_1","breaker_2","breaker_3") for x in ids)
-                     and len(ids) == len(set(ids)) == count)
         return dict(outcome=result.outcome, mission_completed=result.mission_completed,
                     last_confirmed_node=node if type(node) is int and node >= 0 else None,
-                    reported_breaker_count=count if known_count else None,
-                    confirmed_breaker_ids=sorted(ids) if known_ids else None)
+                    reported_breaker_count=_reported_breaker_count(result),
+                    confirmed_breaker_ids=_confirmed_breaker_ids(result))
 
     breaker_progress=Counter()
     for i in range(config.pairs):
@@ -327,11 +369,15 @@ def summarize(rows):
         def median(name):
             known=[getattr(r,name) for r in samples if getattr(r,name) is not None]
             return statistics.median(known) if known else None
+        counts=[_reported_breaker_count(r) for r in samples]
+        known_counts=[count for count in counts if count is not None]
+        ids=[_confirmed_breaker_ids(r) for r in samples]
         report[arm]=dict(n=len(samples),outcomes=dict(sorted(Counter(r.outcome for r in samples).items())),
                          median_confirmed_node=median("last_confirmed_node"),
                          median_seconds=median("seconds"),median_furthest_node=median("furthest_node"),
-                         median_breakers=median("breakers"),breaker_counts=[r.breakers for r in samples],
-                         breaker_ids=dict(Counter(b for r in samples for b in set(r.breaker_ids))))
+                         median_breakers=statistics.median(known_counts) if known_counts else None,
+                         breaker_counts=counts,breaker_ids_unknown=sum(value is None for value in ids),
+                         breaker_ids=dict(Counter(b for value in ids if value is not None for b in value)))
     report["interpretation"]="Медианы описательны; вывод только из подтверждённых пар, победитель не объявляется."
     return report
 
@@ -553,8 +599,9 @@ def classify(rows,rc,forced=None):
     for row in rows:
         if row.get("event")=="mission":
             mission.append(row)
-        elif row is end and isinstance(row.get("mission"),dict):
-            mission.append(row["mission"])
+        elif row is end and "mission" in row:
+            # Distinguish an absent mission from a malformed embedded snapshot.
+            mission.append(row["mission"] if isinstance(row["mission"],dict) else {})
     completed=known_incomplete=False
     for row in mission:
         if row.get("complete") is False:
@@ -596,14 +643,13 @@ def classify(rows,rc,forced=None):
     mission_rows=mission
     confirmed=[r["node"] for r in rows if r.get("event")=="interaction_confirmed"
                and type(r.get("node")) is int and r["node"]>=0]
-    breakers=numbers(mission_rows,"breakers")
-    ids=sorted({b for r in mission_rows if isinstance(r.get("ids"),list) for b in r["ids"] if b in ("breaker_1","breaker_2","breaker_3")})
+    breakers,ids=_breaker_snapshots(mission_rows)
     finish=end.get("t") if end and outcome!="stuck" else final.get("end_t",final.get("t"))
     if not all(type(v) in (float,int) and math.isfinite(v) for v in (start.get("t"),finish)) or finish<start["t"]:
         return AttemptResult("program_failed",paused=True,reason="invalid_time")
     elapsed=max(0.,float(finish)-float(start["t"]))
     return AttemptResult(outcome,elapsed,max(nodes) if nodes else None,
-                         int(max(breakers)) if breakers else None,paused=True,breaker_ids=ids,
+                         breakers,paused=True,breaker_ids=ids,
                          last_place=nodes[-1] if nodes else None, mission_completed=True if completed else False if known_incomplete else None,
                          last_confirmed_node=confirmed[-1] if confirmed else None)
 

@@ -252,7 +252,7 @@ class ProvenanceTests(unittest.TestCase):
     def test_pair_breaker_comparison_requires_consistent_ids(self):
         backend=Backend()
         results=iter([
-            series.AttemptResult("caught",paused=True,breakers=0),
+            series.AttemptResult("caught",paused=True,breakers=0,breaker_ids=[]),
             series.AttemptResult("caught",paused=True,breakers=1,breaker_ids=("breaker_1",)),
             series.AttemptResult("time_limit",paused=True,breakers=2,breaker_ids=("breaker_1",)),
             series.AttemptResult("time_limit",paused=True,breakers=1,breaker_ids=("breaker_1",))
@@ -284,7 +284,7 @@ class ProvenanceTests(unittest.TestCase):
                           for i,fields in enumerate(items))
             end = dict(event="route_end", t=len(items)+2, over=True)
             if final is not None:
-                end["mission"] = dict(complete=False, **final)
+                end["mission"] = dict(complete=False, **final) if isinstance(final,dict) else final
             events += [end, dict(event="series_end", t=len(items)+3, paused=True)]
             # Verify real JSON array/object semantics; no handcrafted result.
             return series.classify(json.loads(json.dumps(events)),0)
@@ -308,6 +308,9 @@ class ProvenanceTests(unittest.TestCase):
         for name,invalid in (
                 ("duplicate",dict(breakers=1,ids=["breaker_1","breaker_1"])),
                 ("fraction",dict(breakers=1.8,ids=["breaker_1"])),
+                ("float-integer",dict(breakers=1.0,ids=["breaker_1"])),
+                ("out-of-range",dict(breakers=4,ids=["breaker_1","breaker_2","breaker_3"])),
+                ("negative",dict(breakers=-1,ids=[])),
                 ("foreign-id",dict(breakers=1,ids=["breaker_1","invalid"])),
                 ("bool",dict(breakers=True,ids=["breaker_1"])),
                 ("wrong-count",dict(breakers=2,ids=["breaker_1"])),
@@ -323,6 +326,7 @@ class ProvenanceTests(unittest.TestCase):
                 self.assertIsNone(pair["B_minus_A_confirmed_breakers"])
                 self.assertEqual(paired["breaker_progress"]["unknown"],1)
                 self.assertEqual(summary["B"]["breaker_ids"],{})
+                self.assertEqual(summary["B"]["breaker_ids_unknown"],1)
 
     def test_raw_breaker_snapshot_history_repeated_or_malformed(self):
         zero=dict(breakers=0,ids=[])
@@ -335,12 +339,15 @@ class ProvenanceTests(unittest.TestCase):
                 ("late-malformed",[zero,one],malformed),
                 ("regression",[one,zero],zero),
                 ("conflicting-id",[one,dict(breakers=1,ids=["breaker_2"])],None),
-                ("missing-id-history",[dict(breakers=0),one],one)):
+                ("missing-id-history",[dict(breakers=0),one],one),
+                ("missing-fields-history",[{},one],one),
+                ("bad-end-shape",[zero,one],["invalid"])):
             with self.subTest(name=name):
                 paired,summary=self._raw_breaker_pair(name,rows,end)
                 self.assertIsNone(paired["pairs"][0]["B_minus_A_confirmed_breakers"])
                 self.assertEqual(paired["breaker_progress"]["unknown"],1)
                 self.assertEqual(summary["B"]["breaker_ids"],{})
+                self.assertEqual(summary["B"]["breaker_ids_unknown"],1)
         paired,summary=self._raw_breaker_pair("legitimate-repeated",[zero,one,one,two],two)
         self.assertEqual(paired["pairs"][0]["B_minus_A_confirmed_breakers"],2)
         self.assertEqual(paired["pairs"][0]["B"]["confirmed_breaker_ids"],["breaker_1","breaker_2"])
