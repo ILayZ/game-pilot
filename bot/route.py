@@ -43,6 +43,7 @@ DARK_WAIT = 2.5        # с: показ идёт в темноту, а у нас
 SHARP = 15             # градусы: круче этого поворачиваем стоя
 SMOOTH_WALK = 20       # то же для плавного хода: на показанном маршруте углы срезает не сильнее обычного
 STILL = 0.8            # с
+MOTIONLESS = 2.0       # пикселей остаётся после вычета поворота камеры: меньше значит, что стоим
 DODGE = (1, .4), (1, .8), (-1, 1.6), (-1, .8)   # застряли, хотя место узнаём: обходим препятствие вбок
 DODGE_NEAR = 5         # узлов: это то же препятствие
 AROUND = (1, .8), (1, .8), (-1, 1.6), (-1, .8)     # ходим по кругу: каждый возврат добавляет шаг в сторону
@@ -249,6 +250,19 @@ class Route:
     def match(self, now, span):
         found = [Fix(i, *r) for i in span if (r := self.matcher.compare(now, self.nodes[i].features))]
         return max((f for f in found if f.points >= ENOUGH), key=quality, default=None)
+
+
+def parallax(old, new, focal):
+    """Сдвиг точек в пикселях, который не объясняется поворотом камеры на месте (медиана)."""
+    a, b = (np.c_[(np.float64(v).reshape(-1, 2) - np.array(SIZE) / 2) / focal, np.ones(len(v))] for v in (old, new))
+    a, b = (v / np.linalg.norm(v, axis=1, keepdims=True) for v in (a, b))
+    keep = np.ones(len(a), bool)
+    for _ in range(6):                    # поворот по согласным точкам: движущийся враг не в счёт
+        u, _, v = np.linalg.svd(a[keep].T @ b[keep])
+        turn = v.T @ np.diag([1, 1, np.linalg.det(v.T @ u.T)]) @ u.T
+        left = np.linalg.norm(a @ turn.T - b, axis=1) * focal
+        keep = left <= 1.5 * np.median(left) + 1e-6
+    return float(np.median(left))
 
 
 def quality(fix):
@@ -911,9 +925,10 @@ class Follower:
         pairs = self.route.matcher.pairs(self.route.now, old[1], 12)
         if not pairs:
             return False
-        shift = pairs[1] - pairs[0]
-        if np.median(np.linalg.norm(shift - np.median(shift, axis=0), axis=1)) > 1.5:
+        if parallax(*pairs, self.route.matcher.focal) > MOTIONLESS:
             return False
+        if self.fix is None:                 # эти узлы насчитали, стоя на месте
+            self.place = max(float(self.floor), self.place - (now - old[0]) / STEP)
         side, seconds = DODGE[self.dodges]
         if not self.dodges:
             known = self.route.known_dodge(self.place)      # как обошли в прошлый раз, иначе куда ведёт путь, иначе влево
