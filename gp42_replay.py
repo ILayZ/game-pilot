@@ -14,7 +14,7 @@ import re
 class Receipt:
     sha: str
     route: str  # versioned route signature
-    flags: tuple[str, ...]
+    flags: tuple[str, ...]  # active options, one per entry
     count: int
     # Factory restores these snapshots on a fresh route for each run.
     start: int | None = None
@@ -62,6 +62,12 @@ def replay(receipt, ticks, fresh):
             or not receipt.route.strip() or not isinstance(receipt.flags, tuple)
             or type(receipt.count) is not int or receipt.count <= 0):
         raise ValueError("invalid receipt")
+    for flag in receipt.flags:
+        if not isinstance(flag, str) or not flag.strip():
+            raise ValueError("invalid active flag")
+        # Hide recovery and direct flee_until changes are absent from Tick.
+        if flag.partition("=")[0].strip().removeprefix("--").replace("_", "-") == "alarm-hide":
+            raise ValueError("alarm-hide replay requires unrecorded state changes")
     ticks = tuple(ticks)
     if len(ticks) != receipt.count:
         raise ValueError("tick count differs from receipt")
