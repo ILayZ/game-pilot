@@ -6,6 +6,30 @@ from gp42_replay import Receipt, Tick, replay
 
 
 class ReplayTest(unittest.TestCase):
+    def test_external_events(self):
+        from gp42_replay import Flee, TurnResult
+        from bot.route import Follower, Node
+        route = SimpleNamespace(nodes=[Node(frozenset(), 0.) for _ in range(50)])
+        meta = replace(self.meta, count=3, start=0)
+        def fresh(m):
+            return Follower(route, start=m.start, smooth=True)
+        original = fresh(meta)
+        original.flee(9.9, -1.)
+        first = original.step([120], 9.95, .12)
+        a = original.step([120], 10., .12)
+        segments = ((10.01, a.turn * .9),)
+        original.reconcile_turn(a, segments, True)
+        b = original.step([120], 10.1, .12)
+        ticks = [Tick(0, 9.95, .12, [120], first, (Flee(9.9, -1.),)),
+                 Tick(1, 10., .12, [120], a, after=(TurnResult(10.02, segments, True),)),
+                 Tick(2, 10.1, .12, [120], b)]
+        controller = fresh(meta)
+        self.assertIsNone(replay(meta, ticks, lambda _: controller).first_difference)
+        self.assertEqual(controller.heading, original.heading)
+        self.assertNotEqual(a.turn, 0)
+        with self.assertRaises(ValueError):
+            replay(meta, [*ticks[:2], replace(ticks[2], before=(Flee(9.),))], self.fresh)
+
     def setUp(self):
         self.meta = Receipt("a" * 40, "route-v1", ("smooth",), 3)
         self.ticks = [Tick(i, 10 + i * .1, .12, i, i) for i in range(3)]
