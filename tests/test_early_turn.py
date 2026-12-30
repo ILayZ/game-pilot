@@ -14,9 +14,9 @@ BEND, TURN = 15, 18          # небольшой поворот (21 граду�
 class World:
     """Бот на самом деле у узла real; кадр похож на этот узел, а на узлы за небольшим поворотом похож слабо."""
 
-    def __init__(self, real, place, weak=0, wrong=None, smooth=True):
+    def __init__(self, real, place, weak=0, wrong=None, smooth=True, seen=BEND):
         nodes = [Node(RUN, -147. if i < BEND else -126. if i < TURN else -71.) for i in range(40)]
-        self.real, self.weak, self.wrong = real, weak, wrong
+        self.real, self.weak, self.wrong, self.seen = real, weak, wrong, seen
         route = SimpleNamespace(nodes=nodes, now=(None, True), match=self.match, drift=lambda _: None, known_dodge=lambda _: None,
                                 locate=lambda _, at, behind=3, ahead=7: self.match(None, range(max(0, int(at) - behind), int(at) + ahead + 1)),
                                 matcher=SimpleNamespace(pairs=lambda *_: None, prompted=lambda *_: False, prompts=lambda *_: False))
@@ -29,7 +29,7 @@ class World:
             return None
         if node in span:
             return Fix(node, 45, self.f.route.nodes[node].heading - self.f.heading, 1.0)
-        return Fix(max(span[0], BEND), self.weak, 0., 1.0) if self.weak and span[-1] >= BEND else None
+        return Fix(self.seen, self.weak, 0., 1.0) if self.weak and self.seen in span else None
 
     def turned(self, limit=5.):
         """(секунд до поворота, где бот был на самом деле)."""
@@ -58,7 +58,7 @@ class EarlyTurnTest(unittest.TestCase):
 
     def test_slightly_better_old_view_does_not_delay_the_turn(self):
         """Соседние узлы похожи: у поворотов 98 и 108 старый узел чуть лучше и при верном счёте."""
-        seconds, _ = World(13., TURN - .1, weak=40).turned()
+        seconds, _ = World(13., TURN - .1, weak=40, seen=TURN - 1).turned()
         self.assertLess(seconds, .5)
 
     def test_false_recognition_does_not_hold_forever(self):
