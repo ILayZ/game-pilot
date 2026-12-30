@@ -34,6 +34,28 @@ class PatrolTest(unittest.TestCase):
         for i in range(3, 8):
             self.assertIn("w", self.tick(i*.2, guard(height=.4)))
 
+    def test_grab_freezes_place_and_heading_then_goes_on(self):
+        """Прогон 20261230_033835: за время захвата насчитали узлы 138-144 и поворот, а камера и место не менялись."""
+        self.tick(0)
+        self.tick(.2)
+        f = self.s.follower
+        place, heading = f.place, f.heading
+        for i in range(8):
+            self.assertFalse(self.tick(.4 + i*.2, guard(height=1.)))
+        self.assertEqual((f.place, f.heading, f.search), (place, heading, 0))
+        self.assertFalse(self.tick(2.0))         # охранник только что пропал: ещё держит
+        self.assertIn("w", self.tick(2.4))
+        self.assertEqual(self.events.count("guard_grab"), 1)
+        self.assertEqual(self.events.count("guard_grab_end"), 1)
+
+    def test_grab_has_a_limit_and_needs_a_close_fresh_guard(self):
+        self.assertIn("w", self.tick(0, guard(height=.9)))
+        self.assertIn("w", self.tick(.2, guard(height=1.), age=.6))
+        self.assertFalse(self.tick(.4, guard(height=1.)))
+        for i in range(1, 15):
+            self.tick(.4 + i*.2, guard(height=1.))
+        self.assertIn("w", self.tick(3.6, guard(height=1.)))
+
     def test_crossing_dropout_and_close_interrupt(self):
         self.s.patrol = Patrol()
         self.tick(0, guard(-26))

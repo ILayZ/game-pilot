@@ -49,6 +49,8 @@ SAME_SCAN = 2        # столько раз подряд картинка не 
 SAME_STOP = 8        # и столько: заканчиваем запуск
 LOST_VIEWS = 12      # столько ответов «не игра» подряд: заканчиваем запуск
 SLIDE = 0.7          # с: упёрлись: сначала шаг вбок, он ничего не стоит
+GRAB_NEAR, GRAB_SURE = .95, .6     # высота и уверенность: охранник вплотную, игра держит бота
+GRAB_LIMIT, GRAB_FRESH = 3.0, .5    # с: дольше не стоим; старше кадру не верим
 REST_REACH = 15      # узлов: ушли от рубильника дальше, ожидание уже ни к чему
 SLIDE_EVERY = 7.0    # с: если опять упёрлись раньше, осматриваемся
 LOOK_EVERY = 4.0     # с: бесплатный лимит 15 запросов в минуту
@@ -104,6 +106,7 @@ class Session:
         self.yaw, self.yaws = 0.0, deque([(float("-inf"), 0.0)], maxlen=64)     # (когда поворот виден на экране, сумма градусов)
         self.tracker = Tracker(profile.chasers)
         self.patrol = None
+        self.grab_from, self.grab_at = None, float("-inf")     # когда охранник схватил и когда его видели вплотную
         if recorder:
             recorder.reset()
             frames = None    # в этом режиме только кольцевая запись
@@ -316,6 +319,28 @@ class Session:
         f.pause_walk(now)
         return True
 
+    def _grabbed(self, f, now):
+        """Охранник схватил: игра 1-2 с не слушает ввод. Не считаем ни узлы, ни повороты, потом идём с того же места."""
+        if self.eyes and not self.eyes.error:
+            at, enemies = self.eyes.seen
+            if now - at < GRAB_FRESH and any(
+                    e.name == "guard" and e.height >= GRAB_NEAR and e.sure >= GRAB_SURE for e in enemies):
+                self.grab_at = at
+        if now - self.grab_at >= GRAB_FRESH:
+            if self.grab_from is not None:
+                self.log("guard_grab_end", place=round(f.place, 1), seconds=round(now - self.grab_from, 2))
+                self.grab_from = None
+            return False
+        if f.fleeing or f.search or f.key_node is not None or f.check:
+            return False
+        if self.grab_from is None:
+            self.grab_from = now
+            self.log("guard_grab", place=round(f.place, 1))
+        if now - self.grab_from > GRAB_LIMIT:
+            return False
+        f.pause_walk(now)
+        return True
+
     def _yield_to_patrol(self, f, now):
         if not self.patrol or f.key_node is not None or f.check or f.asked is not None:
             return False
@@ -420,6 +445,9 @@ class Session:
                     return False
                 return self._dispatch(command, route_follower=f if self.smooth else None)
         if self._waits(f, now):
+            self.walking = False
+            return self._dispatch(Command())
+        if self._grabbed(f, now):
             self.walking = False
             return self._dispatch(Command())
         if self._yield_to_patrol(f, now):
