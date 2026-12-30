@@ -1,0 +1,49 @@
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+
+from gp42_replay import Receipt, Tick, replay
+
+
+class ReplayTest(unittest.TestCase):
+    def setUp(self):
+        self.meta = Receipt("a" * 40, "route-v1", ("smooth",), 3)
+        self.ticks = [Tick(i, 10 + i * .1, .12, i, i) for i in range(3)]
+        self.calls = []
+
+    def fresh(self, meta):
+        self.assertEqual(meta, self.meta)
+
+        def step(gray, now, delay):
+            self.calls.append((gray, now, delay))
+            return gray
+
+        return SimpleNamespace(step=step)
+
+    def test_stop_at_first_difference(self):
+        self.ticks[1] = replace(self.ticks[1], expected=8)
+        result = replay(self.meta, self.ticks, self.fresh)
+        self.assertEqual(result.first_difference, 1)
+        self.assertEqual(result.commands, (0, 1))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_repeat_with_recorded_clock(self):
+        for _ in range(2):
+            result = replay(self.meta, iter(self.ticks), self.fresh)
+            self.assertIsNone(result.first_difference)
+            self.assertEqual(result.commands, (0, 1, 2))
+        self.assertEqual(self.calls, [(i, 10+i*.1, .12) for i in range(3)] * 2)
+
+    def test_invalid_trace_never_steps(self):
+        for ticks in (self.ticks[:-1], self.ticks[::-1],
+                      [self.ticks[0], replace(self.ticks[1], now=9), self.ticks[2]],
+                      [replace(self.ticks[0], delay=float("nan")), *self.ticks[1:]],
+                      [replace(self.ticks[0], observation=None), *self.ticks[1:]]):
+            with self.assertRaises(ValueError):
+                replay(self.meta, ticks, self.fresh)
+        self.assertFalse(self.calls)
+
+    def test_receipt_required(self):
+        for meta in (replace(self.meta, sha="abcdef"), replace(self.meta, route="")):
+            with self.assertRaises(ValueError):
+                replay(meta, self.ticks, self.fresh)
