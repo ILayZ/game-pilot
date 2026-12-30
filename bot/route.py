@@ -43,6 +43,7 @@ DARK_WAIT = 2.5        # с: показ идёт в темноту, а у нас
 SHARP = 15             # градусы: круче этого поворачиваем стоя
 SMOOTH_WALK = 20       # то же для плавного хода: на показанном маршруте углы срезает не сильнее обычного
 STILL = 0.8            # с
+MOTIONLESS = 2.0       # пикселей остаётся после вычета поворота камеры: меньше значит, что стоим
 DODGE = (1, .4), (1, .8), (-1, 1.6), (-1, .8)   # застряли, хотя место узнаём: обходим препятствие вбок
 DODGE_NEAR = 5         # узлов: это то же препятствие
 AROUND = (1, .8), (1, .8), (-1, 1.6), (-1, .8)     # ходим по кругу: каждый возврат добавляет шаг в сторону
@@ -251,6 +252,19 @@ class Route:
         return max((f for f in found if f.points >= ENOUGH), key=quality, default=None)
 
 
+def parallax(old, new, focal):
+    """Сдвиг точек в пикселях, который не объясняется поворотом камеры на месте (медиана)."""
+    a, b = (np.c_[(np.float64(v).reshape(-1, 2) - np.array(SIZE) / 2) / focal, np.ones(len(v))] for v in (old, new))
+    a, b = (v / np.linalg.norm(v, axis=1, keepdims=True) for v in (a, b))
+    keep = np.ones(len(a), bool)
+    for _ in range(6):                    # поворот по согласным точкам: движущийся враг не в счёт
+        u, _, v = np.linalg.svd(a[keep].T @ b[keep])
+        turn = v.T @ np.diag([1, 1, np.linalg.det(v.T @ u.T)]) @ u.T
+        left = np.linalg.norm(a @ turn.T - b, axis=1) * focal
+        keep = left <= 1.5 * np.median(left) + 1e-6
+    return float(np.median(left))
+
+
 def quality(fix):
     return fix.points * min(fix.scale, 1 / fix.scale) ** 2
 
@@ -413,6 +427,7 @@ class Follower:
         lost, start = start is None, start or 0
         self.place, self.at, self.heading = float(start), None, route.nodes[start].heading   # heading: наша оценка в системе маршрута
         self.seen_at, self.fix, self.done, self.lost = None, None, False, False
+        self.known = int(start)    # последний узел, который действительно узнали, а не насчитали вслепую
         self.arrival = self.end_view = None
         self.history = history if history is not None and history.route is route else InteractionHistory(route)
         self._join(start)
@@ -641,7 +656,7 @@ class Follower:
         self.drift = self.raw if None not in (before, self.raw) and before * self.raw > 0 else None      # один замер бывает ложным
         if fix:
             self.arrival = fix
-            self.seen_at = now
+            self.seen_at, self.known = now, fix.node
             pending = sum(d for _, d in self.turns)
             self.heading += 0.7 * (nodes[fix.node].heading - fix.error + pending - self.heading) if abs(
                 nodes[fix.node].heading - fix.error + pending - self.heading) < 60 else 0
@@ -929,9 +944,10 @@ class Follower:
         pairs = self.route.matcher.pairs(self.route.now, old[1], 12)
         if not pairs:
             return False
-        shift = pairs[1] - pairs[0]
-        if np.median(np.linalg.norm(shift - np.median(shift, axis=0), axis=1)) > 1.5:
+        if parallax(*pairs, self.route.matcher.focal) > MOTIONLESS:
             return False
+        if self.fix is None:                 # эти узлы насчитали, стоя на месте
+            self.place = max(float(self.floor), self.place - (now - old[0]) / STEP)
         side, seconds = DODGE[self.dodges]
         if not self.dodges:
             known = self.route.known_dodge(self.place)      # как обошли в прошлый раз, иначе куда ведёт путь, иначе влево
@@ -1038,7 +1054,9 @@ class Follower:
             stop = self.next_tap() if self.span <= SEARCH_SPAN else len(self.route.nodes)
             # При старте в середине могут остаться нерешённые кнопки позади.
             stop = min(stop, min((i for i in self.history.pending if i >= self.place), default=stop))
-            fix = self.route.locate(gray, self.place, span, min(span, stop - int(self.place)))
+            # Место могли насчитать вслепую, стоя у косяка: назад смотрим от последнего узнанного узла.
+            blind = min(RECOVERY_MARGIN, max(0, int(self.place) - self.known))
+            fix = self.route.locate(gray, self.place, span + blind, min(span, stop - int(self.place)))
             if fix and (fix.node > stop or fix.node in recovery.excluded):
                 fix = None
         else:
@@ -1080,7 +1098,8 @@ class Follower:
                     self.fix = None
                     recovery.candidate = other
                     self._candidate_event(other, "proposed")
-                    self.left = PROBE_TURN
+                    # Второй взгляд в сторону показанного вида: от него узнанное уходит за край кадра.
+                    self.left = -PROBE_TURN if fix.error < 0 else PROBE_TURN
                     return Command()
                 accepted = (other,)
         self.fix = fix
@@ -1101,7 +1120,7 @@ class Follower:
             elif accepted:
                 self.relock = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
                                              self.heading - heading, accepted)
-            self.place, self.heading = float(fix.node), heading
+            self.place, self.heading, self.known = float(fix.node), heading, fix.node
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
             if not ordinary:

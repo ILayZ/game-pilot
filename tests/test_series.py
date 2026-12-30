@@ -33,6 +33,11 @@ class Backend:
         return True
 
 
+def fixture_fingerprint():
+    return dict(schema=2, code={}, route={}, model={"state":"missing"}, templates={},
+                settings="fake", runtime={})
+
+
 class SeriesTest(unittest.TestCase):
     def config(self, pairs=3):
         return series.Config(tuple(), ("--alarm-hide",), pairs, 8.)
@@ -43,10 +48,10 @@ class SeriesTest(unittest.TestCase):
             backend = Backend()
             # Stop after two valid attempts; resume without repeating them.
             stop = lambda: len(backend.calls) >= 2
-            series.run(root, self.config(), backend, between_stop=stop)
+            series.run(root, self.config(), backend, fingerprint=fixture_fingerprint, between_stop=stop)
             self.assertEqual(backend.calls, [(), ("--alarm-hide",)])
             resumed = Backend()
-            result = series.run(root, self.config(), resumed)
+            result = series.run(root, self.config(), resumed, fingerprint=fixture_fingerprint)
             self.assertEqual(resumed.calls, [("--alarm-hide",),(),(),("--alarm-hide",)])
             self.assertEqual(result["summary"]["A"]["n"], 3)
             self.assertEqual(result["summary"]["B"]["n"], 3)
@@ -56,7 +61,7 @@ class SeriesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             backend = Backend(["focus_lost","caught","route_lost"])
-            result = series.run(root, self.config(1), backend)
+            result = series.run(root, self.config(1), backend, fingerprint=fixture_fingerprint)
             self.assertEqual(backend.calls, [(),(),("--alarm-hide",)])
             self.assertEqual(result["summary"]["A"]["n"], 1)
             self.assertEqual(len(list((root/"disrupted").iterdir())), 1)
@@ -64,7 +69,7 @@ class SeriesTest(unittest.TestCase):
     def test_three_disruptions_stop_series(self):
         with tempfile.TemporaryDirectory() as folder:
             backend = Backend(["focus_lost","reload_failed","program_failed"])
-            result = series.run(Path(folder), self.config(), backend)
+            result = series.run(Path(folder), self.config(), backend, fingerprint=fixture_fingerprint)
             self.assertEqual(backend.calls, [(),(),()])
             self.assertEqual(result["reason"], "three_disruptions")
             self.assertEqual(result["summary"]["A"]["n"], 0)
@@ -72,19 +77,19 @@ class SeriesTest(unittest.TestCase):
     def test_f9_marks_current_attempt_disrupted_and_stops(self):
         with tempfile.TemporaryDirectory() as folder:
             backend = Backend(["f9"])
-            result = series.run(Path(folder),self.config(),backend)
+            result = series.run(Path(folder),self.config(),backend,fingerprint=fixture_fingerprint)
             self.assertEqual(result["reason"],"f9")
             self.assertEqual(result["summary"]["A"]["n"],0)
             self.assertEqual(len(backend.calls),1)
             resumed = Backend()
-            series.run(Path(folder),self.config(),resumed,between_stop=lambda: bool(resumed.calls))
+            series.run(Path(folder),self.config(),resumed,fingerprint=fixture_fingerprint,between_stop=lambda: bool(resumed.calls))
             self.assertEqual(resumed.calls,[()])
 
     def test_stop_file_and_time_cutoff_admit_no_new_attempt(self):
         with tempfile.TemporaryDirectory() as folder:
             for i,reason in enumerate(("stop_file","until")):
                 backend = Backend()
-                result = series.run(Path(folder)/str(i), self.config(), backend,
+                result = series.run(Path(folder)/str(i), self.config(), backend, fingerprint=fixture_fingerprint,
                                     between_stop=lambda: reason=="stop_file",
                                     time_over=lambda: reason=="until")
                 self.assertEqual(result["reason"],reason)
@@ -93,20 +98,20 @@ class SeriesTest(unittest.TestCase):
     def test_config_cannot_change_mid_series(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)
-            series.run(path,self.config(),Backend(),between_stop=lambda: True)
+            series.run(path,self.config(),Backend(),fingerprint=fixture_fingerprint,between_stop=lambda: True)
             with self.assertRaises(ValueError):
-                series.run(path,self.config(4),Backend())
+                series.run(path,self.config(4),Backend(),fingerprint=fixture_fingerprint)
 
     def test_pending_attempt_is_quarantined_on_resume(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
             config=self.config(1)
-            series.run(root,config,Backend(),between_stop=lambda: True)
+            series.run(root,config,Backend(),fingerprint=fixture_fingerprint,between_stop=lambda: True)
             pending=root/"pending"/"000001"
             pending.mkdir()
-            series.atomic_json(pending/"attempt.json",dict(version=1,sequence=1,slot=0,arm="A"))
+            series.atomic_json(pending/"attempt.json",dict(version=2,sequence=1,slot=0,arm="A", fingerprint=series.read_json(root/"series.json")["fingerprint"]))
             backend=Backend()
-            result=series.run(root,config,backend)
+            result=series.run(root,config,backend,fingerprint=fixture_fingerprint)
             self.assertEqual(backend.calls,[(),("--alarm-hide",)])
             self.assertEqual(len(list((root/"disrupted").iterdir())),1)
             self.assertEqual(result["summary"]["A"]["n"],1)
@@ -169,7 +174,7 @@ class JournalTest(unittest.TestCase):
         one=series.summarize([("A",series.AttemptResult("caught",seconds=3.,furthest_node=5.,breakers=0,paused=True))])
         self.assertEqual(one["A"]["n"],1)
         self.assertEqual(one["A"]["median_seconds"],3.)
-        self.assertIn("разницы не видно",one["interpretation"].lower())
+        self.assertIn("победитель не объявляется",one["interpretation"].lower())
 
     def test_flag_parser_cannot_override_route_or_execution(self):
         self.assertEqual(series.arm_flags("--alarm-hide --smooth"),("--alarm-hide","--smooth"))

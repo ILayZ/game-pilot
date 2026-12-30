@@ -181,7 +181,7 @@ class AlarmIntegration(unittest.TestCase):
         self.session.alarm = None
         self.session.shelters.nodes.add(20)
         for t in (10., 10.2, 10.4):
-            self.assertEqual(self.tick(t, hide=True, enemies=enemy("guard", height=.95))[1], {"w"})
+            self.assertEqual(self.tick(t, hide=True, enemies=enemy("guard", height=.9))[1], {"w"})
         self.assertFalse(self.session.hiding.active)
         self.assertNotIn("alarm_start", [k for k, _ in self.events])
 
@@ -216,7 +216,7 @@ class AlarmIntegration(unittest.TestCase):
         f.route.locate = lambda *_: Fix(int(f.place), 35, 0, 1)
         self.session.alarm = None
         for t in (10., 10.2, 10.4, 10.6):
-            keys = self.tick(t, hide=True, enemies=enemy("guard", height=.95))[1]
+            keys = self.tick(t, hide=True, enemies=enemy("guard", height=.9))[1]
             traces.append(keys)
         self.assertTrue(all(k == {"w", "shift"} for k in traces))
         self.assertFalse(f.fleeing or self.session.hiding.active)

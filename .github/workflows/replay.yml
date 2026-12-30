@@ -1,0 +1,39 @@
+name: replay
+
+# Кадры прошлых попыток: узнаёт ли бот дорогу и врагов не хуже, чем раньше. Подробности: docs/REPLAY.md
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ILayZ/game-pilot-recordings
+          ref: 6668109609f02e0c79701a14063fbf1970da1109    # одни и те же кадры для всех
+          path: recordings
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python replay_check.py recordings
+      - run: python detect_check.py recordings
+        if: ${{ !cancelled() }}      # и тогда, когда дорога стала хуже
