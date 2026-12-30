@@ -1,0 +1,31 @@
+name: GP-42B synthetic polygon CPU
+on:
+  pull_request:
+    paths:
+      - 'gp42_polygon.py'
+      - 'tests/test_gp42_polygon.py'
+      - 'docs/GP42_POLYGON.md'
+      - '.github/workflows/gp42-polygon.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Isolated CPU tests and actual CLI
+        run: |
+          python -m unittest -v tests.test_gp42_polygon
+          python -m gp42_polygon --revision "$(git rev-parse HEAD)" --output gp42-receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gp42-synthetic-development
+          path: gp42-receipt.json
+          retention-days: 7
