@@ -16,6 +16,23 @@ class Receipt:
     route: str  # versioned route signature
     flags: tuple[str, ...]
     count: int
+    # Factory restores these snapshots on a fresh route for each run.
+    start: int | None = None
+    history: object | None = None
+    initial_fix: object | None = None
+
+
+@dataclass(frozen=True)
+class Flee:
+    at: float
+    angle: float = 0.
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    at: float
+    segments: tuple[tuple[float, float], ...]
+    ok: bool
 
 
 @dataclass(frozen=True)
@@ -25,6 +42,8 @@ class Tick:
     delay: float
     observation: object
     expected: object  # original Command, including hold, tap, turn and smooth
+    before: tuple[Flee, ...] = ()
+    after: tuple[Flee | TurnResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -52,13 +71,44 @@ def replay(receipt, ticks, fresh):
                 or not isfinite(tick.now) or tick.now < previous
                 or not isfinite(tick.delay) or tick.delay < 0):
             raise ValueError(f"invalid tick {i}")
+        if not isinstance(tick.before, tuple) or not isinstance(tick.after, tuple):
+            raise ValueError("ordered event tuples required")
+        for event in tick.before:
+            if (not isinstance(event, Flee) or not isfinite(event.at)
+                    or not previous <= event.at <= tick.now or not isfinite(event.angle)):
+                raise ValueError("invalid pre-step event")
+            previous = event.at
         previous = tick.now
+        reconciled = False
+        for event in tick.after:
+            if (not isinstance(event, (Flee, TurnResult)) or not isfinite(event.at)
+                    or event.at < previous):
+                raise ValueError("invalid post-step event")
+            if isinstance(event, TurnResult):
+                if reconciled or type(event.ok) is not bool or not isinstance(event.segments, tuple):
+                    raise ValueError("invalid turn result")
+                reconciled = True
+                sent = tick.now
+                for at, angle in event.segments:
+                    if not sent <= at <= event.at or not isfinite(angle):
+                        raise ValueError("invalid turn segment")
+                    sent = at
+            elif not isfinite(event.angle):
+                raise ValueError("invalid flee angle")
+            previous = event.at
 
     controller = fresh(receipt)
     commands = []
     for tick in ticks:
+        for event in tick.before:
+            controller.flee(event.at, event.angle)
         command = controller.step(tick.observation, tick.now, tick.delay)
         commands.append(command)
         if command != tick.expected:
             return Result(tuple(commands), tick.index)
+        for event in tick.after:
+            if isinstance(event, TurnResult):
+                controller.reconcile_turn(command, event.segments, event.ok)
+            else:
+                controller.flee(event.at, event.angle)
     return Result(tuple(commands), None)
