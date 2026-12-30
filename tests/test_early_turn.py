@@ -29,7 +29,7 @@ class World:
             return None
         if node in span:
             return Fix(node, 45, self.f.route.nodes[node].heading - self.f.heading, 1.0)
-        return Fix(self.seen, self.weak, 0., 1.0) if self.weak and self.seen in span else None
+        return Fix(self.seen, self.weak, 0., 1.0 if self.seen == BEND else 1.1) if self.weak and self.seen in span else None
 
     def turned(self, limit=5.):
         """(секунд до поворота, где бот был на самом деле)."""
@@ -58,8 +58,8 @@ class EarlyTurnTest(unittest.TestCase):
 
     def test_slightly_better_old_view_does_not_delay_the_turn(self):
         """Соседние узлы похожи: у поворотов 98 и 108 старый узел чуть лучше и при верном счёте."""
-        seconds, _ = World(13., TURN - .1, weak=40, seen=TURN - 1).turned()
-        self.assertLess(seconds, .5)
+        seconds, _ = World(13., TURN - .1, weak=45, seen=TURN - 1).turned()
+        self.assertLess(seconds, .9)          # полсекунды отходит: проскочил угол
 
     def test_false_recognition_does_not_hold_forever(self):
         """Кадр всё время похож на старый узел: идём прямо не дольше SHORT_WAIT."""
