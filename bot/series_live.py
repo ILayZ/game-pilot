@@ -17,6 +17,7 @@ from bot.reflex import ReflexObserver, playing
 from bot.series_control import request, reason
 from drive import Drive
 from series import AttemptResult, JournalState, Stuck, classify
+from bot.series_provenance import snapshot_route
 
 POLL = .05
 STOP_GRACE = 8.
@@ -202,6 +203,10 @@ class LiveBackend:
                 self.needs_release = self.needs_release or child.returncode != 0
         return child.returncode,forced
 
+    def prepare_attempt(self,folder,provenance):
+        # The seed route stays unchanged; each attempt gets independent learning.
+        snapshot_route(self.root / self.route, folder / "route-input", provenance["route"])
+
     def run_attempt(self,folder,flags,minutes):
         if self.stop_requested():
             return AttemptResult("f9",paused=self.ensure_paused())
@@ -224,7 +229,7 @@ class LiveBackend:
             return AttemptResult("f9",paused=True)
         journal=(folder/"play.jsonl").resolve()
         tail=JournalTail(journal)
-        args=["--game","fnaf","--offline","--route",self.route,"--control","--now",
+        args=["--game","fnaf","--offline","--route",str((folder/"route-input").resolve()),"--control","--now",
               "--minutes",str(minutes),"--series-log",str(journal),*flags]
         rc,forced=self._run_child(folder,"play.py",args,minutes*60+150.,tail)
         try:
