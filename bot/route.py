@@ -63,6 +63,7 @@ SIDE_AHEAD = 5         # узлов: по кадру на столько впе�
 SIDE_FROM, SIDE_TO = 5, 70    # градусы: меньше не поправляем, больше не верим
 BLIND_RUN = 0.6       # с: короткий рывок от врага, если обратный путь неизвестен
 CONFIRM = 2.5          # с после нажатия: столько ждём, что игра на него ответит (по записям до 1.1)
+AIM_NODES, AIM_STEP = 3, 30     # узлов до кнопки, по которым её узнаём; градусы между взглядами, когда нажали мимо
 TRIES = 3              # полных нажатий без ответа: дальше маршрут не идём
 FLEE, CALM = 4.5, 5.0    # с: от врага бежим назад по пути, потом стоим лицом к нему и ждём
 GAIN = 6.0             # доля ошибки курса, исправляемая за секунду
@@ -444,6 +445,7 @@ class Follower:
         self.short_node, self.short_at, self.short_for = -9, 0.0, 0.0     # до какого узла доходим и с какого времени
         self.reach_node, self.reach_at = -1, 0.0    # к какой кнопке подбираемся и с какого времени
         self.blind_tap, self.reach_seen = None, 0.0    # узел, где нажали без подсказки; когда кнопку видели
+        self.aim, self.aimed = None, -1    # ищем кнопку после нажатия без ответа: [взглядов, осталось повернуть, когда смотреть, найдена]
         self.over_node, self.over_until, self.excess = -1, 0.0, 0.0     # поворот, который проскочили; до какого времени отходим
         self.drift = None          # градусы: насколько снесло влево (дальнейший путь правее)
         self.back = 0.0            # до какого времени пятимся
@@ -625,6 +627,9 @@ class Follower:
             self.seen_at = now
             return Command(frozenset({self.dodge, "shift"}))
         tap = self.next_tap()
+        command = self._aim(gray, now, dt, tap)
+        if command:
+            return command
         self.fix = fix = self.route.locate(gray, self.place, min(BEHIND, int(self.place) - self.floor), min(AHEAD, tap - int(self.place)))
         if self.fallback and fix and now - self.fallback.at >= RECOVERY_RELOCK:
             self.fallback = None
@@ -930,6 +935,45 @@ class Follower:
         step = "w" if near < 0.98 else "s" if near > 1.08 else ""
         go = step and abs(error) < SHARP and (near < 0.8 or (now - self.reach_at) % 0.45 < 0.15)     # вблизи шажками
         return Command(frozenset(step if go else ""), None, turn)
+
+    def _aim(self, gray, now, dt, tap):
+        """Нажали, а игра молчит: подсказка видна и сбоку от кнопки. Повернуться к самой кнопке, если надо, осмотревшись по кругу.
+        None: повёрнуты, не нашли или искать не нужно."""
+        if self.asked != tap or not self.history.tries.get(tap) or self.aimed == tap or self.place < tap - 1:
+            self.aim = None
+            return None
+        node = self.route.nodes[tap]
+        if self.aim is None:
+            self.aim = [0, 0.0, now, False]      # взглядов, осталось повернуть, когда смотреть, кнопка найдена
+        looks, left, at, found = self.aim
+        self.seen_at = self.best_at = now
+        self.past = []
+        if left:
+            limit = TURN_SPEED * dt
+            turn = max(-limit, min(limit, left))
+            self.heading += turn
+            self.aim[1:3] = left - turn, now + SEARCH_WAIT
+            return Command(turn=turn)
+        if now < at:
+            return Command()
+        if found:
+            self.aim, self.aimed = None, tap
+            return None
+        fix = self.route.locate(gray, tap, AIM_NODES, 0)
+        if fix:
+            self.heading = self.route.nodes[fix.node].heading - fix.error      # своё направление могли считать неверно
+            left = node.heading - self.heading
+            if not looks and abs(left) < SHARP:  # и так смотрим на неё
+                self.aim, self.aimed = None, tap
+                return None
+            self.aim[1], self.aim[3] = left, True
+        elif looks < 360 // AIM_STEP:
+            self.aim[:2] = looks + 1, float(AIM_STEP)
+        else:                                    # полный круг: смотрим туда же, откуда начали
+            self.heading -= 360
+            self.aim, self.aimed = None, tap
+            return None
+        return Command()
 
     def _stuck(self, now):
         """Держим «вперёд» уже STILL секунд, а картинка та же: упёрлись. Поворот камеры не в счёт."""

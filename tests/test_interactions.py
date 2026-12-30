@@ -8,7 +8,7 @@ import numpy as np
 
 from bot.profile import load
 from bot.reflex import ReflexObserver
-from bot.route import CONFIRM, TAP_WAIT, TRIES, Follower, Node
+from bot.route import CONFIRM, TAP_WAIT, TRIES, Fix, Follower, Node
 from tests import encounters
 
 QUIET, TOLD = np.zeros((36, 58), np.uint8), np.full((36, 58), 255, np.uint8)     # ответа нет; ответ на экране
@@ -18,7 +18,7 @@ MOVED = np.full((36, 58), 2, np.uint8)       # надпись уже уехал�
 def follower(prompted=True, history=None):
     route = history.route if history else SimpleNamespace(
         nodes=[Node(frozenset({"w"}), 0, "e" if i == 1 else None) for i in range(12)],
-        now=(None, True), locate=lambda *_: None, drift=lambda _: None,
+        now=(None, True), locate=lambda *_: Fix(1, 50, 0.0, 1.0), drift=lambda _: None,
         matcher=SimpleNamespace(prompts=lambda _: True, prompted=lambda *_: prompted, compare=lambda *_: None, pairs=lambda *_: None))
     return Follower(route, {"e": .4}, start=1, history=history, success=lambda gray: {0: 0, 2: 2}.get(int(gray[0, 0]), 1))
 
@@ -45,6 +45,47 @@ class InteractionTest(unittest.TestCase):
         self.assertFalse(hold)
         self.assertIn("1", f.failure)
         self.assertEqual((f.history.pending, f.history.confirmed), ({1}, set()))
+
+    def beside(self, offset, known=True, seconds=40):
+        """Бот стоит у кнопки, но смотрит на offset градусов мимо и сам этого не знает. Подсказка видна отовсюду."""
+        f = follower()
+        turned, presses, held, screen = 0.0, [], False, QUIET
+        def locate(gray, place, behind, ahead):
+            away = (offset - turned + 180) % 360 - 180           # где кнопка: градусы вправо от взгляда
+            return Fix(1, 50, away, 1.0) if known and abs(away) < 25 else None
+        f.route.locate = locate
+        for i in range(int(seconds / .05)):
+            command = f.step(screen, i * .05)
+            turned += command.turn
+            if "e" in command.hold and not held:
+                presses.append(round((offset - turned + 180) % 360 - 180))
+            held = "e" in command.hold
+            screen = TOLD if held and abs(presses[-1]) < 20 else QUIET
+            if f.failure or f.history.confirmed:
+                break
+        return f, presses
+
+    def test_unanswered_press_beside_the_button_turns_to_it(self):
+        """Живая попытка 30.12.2026 065609: трижды нажал E, глядя в дверной проём рядом с рубильником."""
+        for offset in (-150, -70, 45, 70, 180):
+            with self.subTest(offset=offset):
+                f, presses = self.beside(offset)
+                self.assertEqual((f.failure, f.history.confirmed, len(presses)), (None, {1}, 2))
+                self.assertLess(abs(presses[-1]), 5)
+
+    def test_button_never_recognized_is_pressed_as_before(self):
+        f, presses = self.beside(90, known=False)
+        self.assertEqual(presses, [90] * TRIES)                  # после полного круга смотрим туда же
+        self.assertIn("1", f.failure)
+
+    def test_no_turn_when_already_facing_the_button(self):
+        f, presses = follower(), []
+        for i in range(90):
+            command = f.step(QUIET, i * .05)
+            self.assertEqual(command.turn, 0)
+            presses += [i] if "e" in command.hold and (not presses or i - presses[-1] > 20) else []
+        self.assertEqual(len(presses), 2)
+        self.assertLess((presses[1] - presses[0]) * .05, .4 + CONFIRM + .2)      # осмотр не задерживает повтор
 
     def test_second_press_can_succeed(self):
         f = follower()
