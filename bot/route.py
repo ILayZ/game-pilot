@@ -413,6 +413,7 @@ class Follower:
         lost, start = start is None, start or 0
         self.place, self.at, self.heading = float(start), None, route.nodes[start].heading   # heading: наша оценка в системе маршрута
         self.seen_at, self.fix, self.done, self.lost = None, None, False, False
+        self.known = int(start)    # последний узел, который действительно узнали, а не насчитали вслепую
         self.arrival = self.end_view = None
         self.history = history if history is not None and history.route is route else InteractionHistory(route)
         self._join(start)
@@ -633,7 +634,7 @@ class Follower:
         self.drift = self.raw if None not in (before, self.raw) and before * self.raw > 0 else None      # один замер бывает ложным
         if fix:
             self.arrival = fix
-            self.seen_at = now
+            self.seen_at, self.known = now, fix.node
             pending = sum(d for _, d in self.turns)
             self.heading += 0.7 * (nodes[fix.node].heading - fix.error + pending - self.heading) if abs(
                 nodes[fix.node].heading - fix.error + pending - self.heading) < 60 else 0
@@ -1020,7 +1021,9 @@ class Follower:
             stop = self.next_tap() if self.span <= SEARCH_SPAN else len(self.route.nodes)
             # При старте в середине могут остаться нерешённые кнопки позади.
             stop = min(stop, min((i for i in self.history.pending if i >= self.place), default=stop))
-            fix = self.route.locate(gray, self.place, span, min(span, stop - int(self.place)))
+            # Место могли насчитать вслепую, стоя у косяка: назад смотрим от последнего узнанного узла.
+            blind = min(RECOVERY_MARGIN, max(0, int(self.place) - self.known))
+            fix = self.route.locate(gray, self.place, span + blind, min(span, stop - int(self.place)))
             if fix and (fix.node > stop or fix.node in recovery.excluded):
                 fix = None
         else:
@@ -1062,7 +1065,8 @@ class Follower:
                     self.fix = None
                     recovery.candidate = other
                     self._candidate_event(other, "proposed")
-                    self.left = PROBE_TURN
+                    # Второй взгляд в сторону показанного вида: от него узнанное уходит за край кадра.
+                    self.left = -PROBE_TURN if fix.error < 0 else PROBE_TURN
                     return Command()
                 accepted = (other,)
         self.fix = fix
@@ -1079,7 +1083,7 @@ class Follower:
             if accepted and not (ordinary and fix.points >= RECOVERY_STRONG):
                 self.relock = RecoveryReturn(recovery, now, now, self.place, self.tap_from, self.search,
                                              self.heading - heading, accepted)
-            self.place, self.heading = float(fix.node), heading
+            self.place, self.heading, self.known = float(fix.node), heading, fix.node
             self.floor = 0
             self.search, self.seen_at, self.turns, self.span = 0, now, [], SEARCH_SPAN
             if not ordinary:

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from bot.route import Fix, Follower, Node, PROBE_TURN, RECOVERY_STRONG
+from bot.route import Fix, Follower, Node, PROBE_TURN, RECOVERY_STRONG, SEARCH_SPAN
 from tests.test_resume import route
 
 
@@ -30,6 +30,28 @@ class SearchTest(unittest.TestCase):
         self.f.step(self.b, .8)
         self.f.step(self.b, 1.2)
         self.assertEqual(self.locate.call_args.args[1], 273)
+
+    def test_second_look_turns_towards_the_taught_view(self):
+        """Прогон 20261230_025128: дверь слева, взгляд вправо убирал её из кадра, и верный узел отвергался."""
+        for error, turn in ((-11.3, -PROBE_TURN), (9.6, PROBE_TURN)):
+            with self.subTest(error=error):
+                self.setUp()
+                self.f.route.known_dodge = lambda _: None
+                self.locate.return_value = Fix(267, 18, error, 1)
+                self.f.step(self.a, 0)
+                self.assertEqual(self.f.step(self.a, .2).turn, turn)
+                self.locate.return_value = Fix(266, 20, error - turn, 1)
+                self.f.step(self.b, .6)
+                self.assertEqual((self.f.place, self.f.search), (266, 0))
+
+    def test_search_reaches_back_to_the_last_recognised_node(self):
+        """Там же: узнали 70, упёрлись в косяк, насчитали 81. Настоящий узел 66 должен попасть в поиск."""
+        self.f.place, self.f.known = 81., 70
+        self.locate.return_value = None
+        self.f.step(self.a, 0)
+        _, place, behind, ahead = self.locate.call_args.args
+        self.assertLessEqual(place - behind, 66)
+        self.assertEqual(ahead, SEARCH_SPAN)
 
     def test_confirm_then_lose(self):
         self.propose()
