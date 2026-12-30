@@ -67,6 +67,12 @@ class ReplayTest(unittest.TestCase):
                 replay(self.meta, ticks, self.fresh)
         self.assertFalse(self.calls)
 
+    def test_alarm_hide_rejected_before_factory(self):
+        for flag in ("--alarm-hide", "alarm-hide", "alarm_hide", "--alarm-hide=true"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "alarm-hide"):
+                replay(replace(self.meta, flags=("smooth", flag)), self.ticks,
+                       lambda _: self.fail("unsupported trace reached factory"))
+
     def test_receipt_required(self):
         for meta in (replace(self.meta, sha="abcdef"), replace(self.meta, route="")):
             with self.assertRaises(ValueError):
