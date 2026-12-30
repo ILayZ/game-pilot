@@ -56,6 +56,11 @@ class EarlyTurnTest(unittest.TestCase):
             seconds, _ = World(TURN - 1., TURN - .1, smooth=smooth).turned()
             self.assertLess(seconds, .5)
 
+    def test_slightly_better_old_view_does_not_delay_the_turn(self):
+        """Соседние узлы похожи: у поворотов 98 и 108 старый узел чуть лучше и при верном счёте."""
+        seconds, _ = World(13., TURN - .1, weak=40).turned()
+        self.assertLess(seconds, .5)
+
     def test_false_recognition_does_not_hold_forever(self):
         """Кадр всё время похож на старый узел: идём прямо не дольше SHORT_WAIT."""
         seconds, _ = World(12., TURN - .1, wrong=13).turned()

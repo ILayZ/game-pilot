@@ -51,7 +51,7 @@ SLIP = 4, 20           # узлов: очнулись настолько поз�
 SHORT = 0.85           # масштаб: мельче значит, что до узла ещё не дошли
 CLOSER = 0.06          # на столько (логарифм масштаба) вид приближается за один узел бега
 OVER = 0.04            # лишнего приближения (логарифм масштаба) у поворота: проскочили
-EARLY = 6              # узлов до крутого поворота: столько сверяем и за прошлым поворотом, не рано ли поворачивать
+EARLY, EARLY_SURE = 6, 1.3     # узлов до крутого поворота: столько сверяем и за прошлым поворотом, не рано ли поворачивать; во столько раз они должны подходить лучше
 SHORT_WAIT = 2.0       # с: столько доходим, не считая узлы
 FEW = 250              # точек: меньше значит, что кадр тёмный
 PROMPT = 0.6           # сходство подсказки («Нажать E») с показанной: она на экране
@@ -915,7 +915,7 @@ class Follower:
             self.early_turn, self.early_at, self.early_until = turn, 0.0, 0.0
         hidden = range(max(0, turn - 1 - EARLY), min(self.floor, turn - 1))
         old = self.route.match(self.route.now, hidden) if hidden else None
-        if old and (not fix or quality(old) > quality(fix)):
+        if old and (not fix or quality(old) > EARLY_SURE * quality(fix)):
             self.early_at = self.early_at or now
             self.early_until = min(now + STEP * (turn - 1 - old.node), self.early_at + SHORT_WAIT)     # не дольше: узнали не то
             if now < self.early_until:
