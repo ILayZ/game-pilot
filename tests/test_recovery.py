@@ -1,11 +1,19 @@
 """Возвращение после побега, без игры и записей."""
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from bot.route import CALM, ENOUGH, FLEE, Follower, Matcher, Node, Route
 from tests.test_flee import GRAY, RUN, follower
 from tests.test_route import view
+
+
+def setUpModule():
+    """Здесь проверяется один поиск с места, без переходов на новое (они в test_wander)."""
+    limit = mock.patch("bot.route.WANDERS", 0)
+    limit.start()
+    unittest.addModuleCleanup(limit.stop)
 
 READY = FLEE + CALM
 

@@ -1,9 +1,17 @@
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from bot.route import Fix, Follower, Node
 from tests.benchmark_recorder import session_for
+
+
+def setUpModule():
+    """Здесь проверяется один поиск с места, без переходов на новое (они в test_wander)."""
+    limit = mock.patch("bot.route.WANDERS", 0)
+    limit.start()
+    unittest.addModuleCleanup(limit.stop)
 
 
 class ArrivalTest(unittest.TestCase):

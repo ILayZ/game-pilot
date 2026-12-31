@@ -33,6 +33,9 @@ PROBE_ERROR = 8.0      # допустимая ошибка угла второг
 RECOVERY_RELOCK = 3.0  # с: не выбрасываем область сразу после привязки
 SEARCH_LIMIT = 30.0   # с на обычный поиск, включая повторные попытки
 SEARCH_SPAN = 14       # узлов в обе стороны
+WANDERS = 5            # не нашли дорогу: столько раз переходим на новое место и ищем оттуда. 0: сдаёмся сразу
+WANDER_RUN = 2.0       # с: столько идём туда, где вид открытее
+WANDER_WIDER = 30      # узлов: на столько в обе стороны шире ищем с каждого нового места
 TURN_SPEED = 300       # градусов в секунду
 TURN_ACCEL = 900       # градусов/с²: плавный режим, только обычный ход
 BLACK = 8              # яркость: темнее этого не видно ничего
@@ -316,6 +319,9 @@ class Recovery:
         self.side_until, self.side = 0., "a"
         self.features, self.best = None, None
         self.view_score, self.direction = -1., 0.
+        self.views = []         # (открытость вида, курс камеры) за этот поиск
+        self.wide = False       # ищем с нового места: никто не гонится
+        self.wander_until = None    # до какого времени идём на новое место; 0: ещё поворачиваемся
         self.move_until = None
         self.span = None  # при обычном поиске сохраняем исходный радиус
         self.candidate, self.rejected = None, []
@@ -355,6 +361,7 @@ class Recovery:
         self.excluded = {i for item in self.rejected if not view_changed(item.view, self.view)
                          for i in range(item.fix.node - PROBE_NODES, item.fix.node + PROBE_NODES + 1)}
         score = float(self.view[4:24, 6:42].reshape(4, 5, 6, 6).std(axis=(1, 3)).mean())
+        self.views.append((score, heading))
         if score > self.view_score:
             self.view_score, self.direction = score, heading
 
@@ -451,6 +458,7 @@ class Follower:
         self.back = 0.0            # до какого времени пятимся
         self.recovery = self.relock = self.fallback = None
         self.recovery_events = []
+        self.wanders, self.wander_from, self.wander_way, self.wander_events = 0, -1, None, []     # переходов подряд; узнанный узел перед ними; куда шли
         self.ordinary, self.search_events = None, []
         self.flee_until, self.fleeing = 0.0, False      # до какого времени бежим назад от врага
         self.turns = []            # (время, градусы): что уже повёрнуто, но ещё не видно на экране. None: только что
@@ -1058,8 +1066,31 @@ class Follower:
         self.dodge_until = self.over_until = 0.
         self.short_node, self.reach_node = -9, -1
         self.off_route = True
-        self.lost = now >= recovery.deadline or self.search > SEARCH_TURNS
         self.seen_at = self.best_at = now
+        if now >= recovery.deadline or self.search > SEARCH_TURNS:
+            self._give_up(now)
+
+    def _give_up(self, now):
+        """С этого места дорогу не узнать. Идём туда, где вид открытее, и ищем оттуда шире."""
+        old = self.recovery or self.ordinary
+        if self.known > self.wander_from:       # с прошлого раза прошли дальше: это другая потеря
+            self.wanders, self.wander_from, self.wander_way = 0, self.known, None
+        if self.wanders >= WANDERS or not old.views:
+            self.lost = True
+            return
+        self.wanders += 1
+        back = None if self.wander_way is None else self.wander_way + 180
+        way = max(old.views, key=lambda v: v[0] * (0.5 if back is not None and abs(wrap_angle(v[1] - back)) < 60 else 1))[1]
+        self.recovery, self.ordinary = Recovery(self.place, old if self.recovery else None), None
+        # Старт без известного места ищет по всему маршруту, так и продолжаем.
+        self.recovery.low = 0 if self.span > SEARCH_SPAN else max(0, self.recovery.low - WANDER_WIDER)
+        self.recovery.high = len(self.route.nodes) if self.span > SEARCH_SPAN else self.recovery.high + WANDER_WIDER
+        self.recovery.deadline = now + RECOVERY_LIMIT
+        self.recovery.wide, self.recovery.wander_until = True, 0.
+        self.wander_way = way
+        self.wander_events.append(dict(number=self.wanders, place=round(self.place, 1), heading=round(way)))
+        self.left, self.back, self.end_view = wrap_angle(way - self.heading), 0., None
+        self.search = 1 + 360 // SEARCH_STEP        # на новом месте хватит одного круга
 
     def _search(self, gray, now, dt) -> Command:
         ordinary = self.recovery is None
@@ -1070,7 +1101,7 @@ class Follower:
         recovery = self.recovery or self.ordinary
         if self.lost or now >= recovery.deadline:
             self._end_candidate("timeout")
-            self.lost = True
+            self._give_up(now)
             return Command()
         if now < self.back:
             return Command(frozenset({"s"}))
@@ -1081,6 +1112,15 @@ class Follower:
             self.heading += turn
             self.look_at = now + SEARCH_WAIT
             return Command(turn=turn)
+        if recovery.wander_until is not None:
+            if not recovery.wander_until:
+                recovery.wander_until = now + WANDER_RUN
+            if now < recovery.wander_until:
+                _, side = recovery.retreat(gray, now, dt, False)    # упёрлись: обходим боком
+                return Command(frozenset({side or "w"}))
+            recovery.wander_until = recovery.previous = None
+            self.look_at = now + SEARCH_WAIT
+            return Command()
         if now < self.look_at:
             return Command()
         if recovery.move_until is not None:
@@ -1176,8 +1216,10 @@ class Follower:
                 self._blocked(fix.node, now)
             return Command()
         self.search += 1
-        self.lost = self.search > SEARCH_TURNS
-        self.left = 0.0 if self.lost else float(SEARCH_STEP)
+        if self.search > SEARCH_TURNS:
+            self._give_up(now)
+            return Command()
+        self.left = float(SEARCH_STEP)
         if self.search == 1 + 360 // SEARCH_STEP:
             if not ordinary or recovery.view_score >= 5:
                 self.left = (recovery.direction - self.heading + 180) % 360 - 180

@@ -1,11 +1,19 @@
 """GP-21 regressions on synthetic views; no owner recordings."""
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from bot.route import CALM, FLEE, RECOVERY_LIMIT, Fix, Follower, Node, Route
 from tests.test_flee import GRAY, RUN
 from tests.test_route import view
+
+
+def setUpModule():
+    """Здесь проверяется один поиск с места, без переходов на новое (они в test_wander)."""
+    limit = mock.patch("bot.route.WANDERS", 0)
+    limit.start()
+    unittest.addModuleCleanup(limit.stop)
 
 READY = FLEE + CALM
 
