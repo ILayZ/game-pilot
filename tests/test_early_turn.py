@@ -1,6 +1,7 @@
 """Не поворачивать, пока не миновали ряд автоматов: счётчик ушёл вперёд за небольшой поворот (узлы 158 и 161, серии 30.12.2026)."""
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -60,6 +61,35 @@ class EarlyTurnTest(unittest.TestCase):
         """Соседние узлы похожи: у поворотов 98 и 108 старый узел чуть лучше и при верном счёте."""
         seconds, _ = World(13., TURN - .1, weak=45, seen=TURN - 1).turned()
         self.assertLess(seconds, .9)          # полсекунды отходит: проскочил угол
+
+    def test_one_false_frame_does_not_carry_past_the_corner(self):
+        """Счёт верный, первый кадр ложно похож на старый узел, дальше место узнаётся: идти за угол нельзя."""
+        w = World(TURN - 1., TURN - .1, wrong=TURN - 7)
+        match = w.f.route.match
+
+        def once(now, span):
+            fix = match(now, span)
+            if fix and span[0] < BEND:           # сверка со старыми узлами прошла: дальше кадры верные
+                w.wrong = None
+            return fix
+        w.f.route.match = once
+        _, where = w.turned()
+        self.assertIsNone(w.wrong)
+        self.assertLess(where, TURN + 1)
+
+    def test_log_shows_the_wait_and_shadow_does_not_move(self):
+        def run(hold):
+            with patch("bot.route.EARLY_HOLD", hold):
+                w = World(12., TURN - .1)
+                seconds, _ = w.turned()
+                return seconds, w.f.early_events
+        seconds, events = run(True)
+        self.assertEqual([e["result"] for e in events], ["start", "end"])
+        self.assertEqual((events[0]["turn"], events[0]["node"]), (TURN, 12))
+        self.assertGreater(events[1]["seconds"], .5)
+        shadow, events = run(False)
+        self.assertLess(shadow, seconds)
+        self.assertEqual((events[0]["result"], events[0]["hold"]), ("start", False))
 
     def test_false_recognition_does_not_hold_forever(self):
         """Кадр всё время похож на старый узел: идём прямо не дольше SHORT_WAIT."""

@@ -522,6 +522,9 @@ class Session:
         for event in f.search_events:
             self.log("search_match", **event)
         f.search_events.clear()
+        for event in f.early_events:
+            self.log("early_turn", **event)
+        f.early_events.clear()
         for event in f.recovery_events:
             self.log("recovery_candidate", **event)
         f.recovery_events.clear()

@@ -52,6 +52,7 @@ SHORT = 0.85           # масштаб: мельче значит, что до 
 CLOSER = 0.06          # на столько (логарифм масштаба) вид приближается за один узел бега
 OVER = 0.04            # лишнего приближения (логарифм масштаба) у поворота: проскочили
 EARLY, EARLY_SURE = 6, 1.3     # узлов до крутого поворота: столько сверяем и за прошлым поворотом, не рано ли поворачивать; во столько раз они должны подходить лучше
+EARLY_HOLD = True       # False: только записать, что правило сработало бы (для сравнения)
 SHORT_WAIT = 2.0       # с: столько доходим, не считая узлы
 FEW = 250              # точек: меньше значит, что кадр тёмный
 PROMPT = 0.6           # сходство подсказки («Нажать E») с показанной: она на экране
@@ -444,6 +445,7 @@ class Follower:
         self.floor = int(start)    # узел последнего сделанного крутого поворота
         self.raw, self.past, self.black_at = None, [], float("inf")
         self.short_node, self.short_at, self.short_for = -9, 0.0, 0.0     # до какого узла доходим и с какого времени
+        self.early_events, self.early_open = [], None      # для журнала; у какого поворота и с какого времени идём прямо
         self.early_turn, self.early_at, self.early_until = -1, 0.0, 0.0    # поворот, до которого ещё не дошли; с какого и до какого времени идём прямо
         self.reach_node, self.reach_at = -1, 0.0    # к какой кнопке подбираемся и с какого времени
         self.blind_tap, self.reach_seen = None, 0.0    # узел, где нажали без подсказки; когда кнопку видели
@@ -715,6 +717,7 @@ class Follower:
         elif aligned and not self._waits_for_dark(gray, now):
             self.place += dt / STEP
         turn = self._early(fix, now)
+        self._early_end(now)
         if turn:
             self.place = min(self.place, turn - 0.01)
         self.place = min(max(self.place, self.floor), tap, len(nodes) - 1.0)
@@ -915,12 +918,28 @@ class Follower:
             self.early_turn, self.early_at, self.early_until = turn, 0.0, 0.0
         hidden = range(max(0, turn - 1 - EARLY), min(self.floor, turn - 1))
         old = self.route.match(self.route.now, hidden) if hidden else None
+        before = self.early_until
         if old and (not fix or quality(old) > EARLY_SURE * quality(fix)):
             self.early_at = self.early_at or now
             self.early_until = min(now + STEP * (turn - 1 - old.node), self.early_at + SHORT_WAIT)     # не дольше: узнали не то
-            if now < self.early_until:
+        elif fix:
+            self.early_until = min(self.early_until, now)       # узнали место за прошлым поворотом: прежний кадр обманул
+        if now < self.early_until:
+            if before <= now:
+                self.early_open = turn, now
+                self.early_events.append(dict(result="start", turn=turn, node=old.node, points=old.points, hold=EARLY_HOLD,
+                                              fix=fix and fix.node, fix_points=fix and fix.points))
+            if EARLY_HOLD:
                 self.seen_at = now               # место узнали, искать себя не нужно
-        return turn if now < self.early_until else None
+                return turn
+        return None
+
+    def _early_end(self, now):
+        """Перестали идти прямо: в журнал, у какого поворота и сколько шли."""
+        if self.early_open and (now >= self.early_until or self.early_turn != self.early_open[0]):
+            turn, since = self.early_open
+            self.early_open = None
+            self.early_events.append(dict(result="end", turn=turn, seconds=round(now - since, 2), hold=EARLY_HOLD, place=round(self.place, 1)))
 
     def next_tap(self):
         """Ближайший узел с несделанным нажатием: дальше него место не продвигаем."""
