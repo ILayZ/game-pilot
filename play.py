@@ -522,6 +522,9 @@ class Session:
         for event in f.search_events:
             self.log("search_match", **event)
         f.search_events.clear()
+        for event in f.wander_events:
+            self.log("wander", **event)
+        f.wander_events.clear()
         for event in f.recovery_events:
             self.log("recovery_candidate", **event)
         f.recovery_events.clear()
@@ -558,7 +561,7 @@ class Session:
         # search counts only while an enemy or a guard was seen recently.
         # After a shelter the bot is still finding the route, but nobody chases it.
         self.left_shelter = self.left_shelter and not f.fleeing
-        chased = f.fleeing or f.recovery is not None and not self.left_shelter
+        chased = f.fleeing or f.recovery is not None and not f.recovery.wide and not self.left_shelter
         recent = chased or now - self.hide_threat_at <= THREAT_MEMORY
         eligible = chased or bool(f.search) and recent
         before = h.phase

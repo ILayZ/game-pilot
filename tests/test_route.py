@@ -1,6 +1,7 @@
 """Маршрут на нарисованной панораме: камера поворачивает по командам Follower, картинка меняется честно."""
 import tempfile
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -129,7 +130,8 @@ class RouteTest(unittest.TestCase):
 
     def test_gives_up_when_nothing_matches(self):
         follower = Follower(self.route)
-        commands, _, _ = self.drive(follower, 0, seconds=30, dark=True)
+        with mock.patch("bot.route.WANDERS", 0):         # переходы на новое место проверяет test_wander
+            commands, _, _ = self.drive(follower, 0, seconds=30, dark=True)
         self.assertTrue(follower.lost)
         self.assertFalse(any(c.hold - {"s"} for c in commands))      # только отходит от стены
 

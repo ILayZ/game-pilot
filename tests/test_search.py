@@ -1,9 +1,17 @@
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from bot.route import Fix, Follower, Node, PROBE_TURN, RECOVERY_STRONG, SEARCH_SPAN
 from tests.test_resume import route
+
+
+def setUpModule():
+    """Здесь проверяется один поиск с места, без переходов на новое (они в test_wander)."""
+    limit = mock.patch("bot.route.WANDERS", 0)
+    limit.start()
+    unittest.addModuleCleanup(limit.stop)
 
 
 class SearchTest(unittest.TestCase):
