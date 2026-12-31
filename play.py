@@ -336,6 +336,8 @@ class Session:
         if self.grab_from is None:
             self.grab_from = now
             self.log("guard_grab", place=round(f.place, 1))
+            if self.alarm:
+                self.alarm.grabbed(now, f.place)
         if now - self.grab_from > GRAB_LIMIT:
             return False
         f.pause_walk(now)
@@ -654,6 +656,8 @@ class Session:
         a.advance(now)
         if not a.active:
             return False, None
+        if self.grab_from is not None and now - self.grab_from <= GRAB_LIMIT and not (a.decided or f.fleeing or self.hiding.active):
+            return False, None      # пока держат, игра не слушает ввод: укрытие выберем, когда отпустят
         if self.hiding.active:
             if not a.decided:
                 a.skip(now, f, "existing_hide")

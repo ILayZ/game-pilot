@@ -51,9 +51,9 @@ class AlarmIntegration(unittest.TestCase):
 
     def start(self, target):
         self.session.shelters.nodes.add(target)
-        self.tick(10, enemies=enemy("guard", height=.95))
+        self.tick(10, enemies=enemy("guard", height=.92))
         self.session.shelters.observe(10.1, Fix(20, 35, 0, 1), False)
-        self.tick(10.2, enemies=enemy("guard", height=.95))
+        self.tick(10.2, enemies=enemy("guard", height=.92))
 
     def test_forward_and_reverse_and_far(self):
         self.start(25)
@@ -64,7 +64,7 @@ class AlarmIntegration(unittest.TestCase):
         """Охранник закрыл весь экран: место в этот момент не узнать."""
         self.session.shelters.nodes.add(25)
         for t in (10., 10.2):
-            self.tick(t, enemies=enemy("guard", height=.95))
+            self.tick(t, enemies=enemy("guard", height=.92))
         self.assertTrue(self.session.alarm.active)
 
     def test_waits_for_a_fix_after_the_guard_covers_the_screen(self):
@@ -94,6 +94,43 @@ class AlarmIntegration(unittest.TestCase):
         self.assertTrue(self.f.fleeing)
         self.assertIn("alarm_skip", [k for k, _ in self.events])
 
+    def test_grab_starts_the_alarm_but_the_choice_waits_for_release(self):
+        self.session.shelters.nodes.add(15)
+        self.session.alarm.grabbed(10., self.f.place)
+        self.session.grab_from = 10.
+        self.session.shelters.observe(10.1, Fix(20, 35, 0, 1), False)
+        self.assertEqual(self.session._alarm_route(self.f, 10.2, Reflex(True), False), (False, None))
+        self.assertFalse(self.session.alarm.decided)
+        self.session.grab_from = None
+        self.session.shelters.observe(11.5, Fix(20, 35, 0, 1), False)
+        self.session._alarm_route(self.f, 11.6, Reflex(True), False)
+        self.assertEqual(self.session.alarm.target, 15)
+        self.assertTrue(self.f.fleeing)
+
+    def test_a_real_grab_leads_to_the_shelter(self):
+        """Охранник вплотную на настоящем такте: тревога, пауза, пока держит, потом назад к укрытию."""
+        self.session.shelters.nodes.add(15)
+        for t in (10., 10.2, 10.4):
+            self.tick(t, enemies=enemy("guard", height=.99))
+        self.assertTrue(self.session.alarm.active)
+        self.assertFalse(self.f.fleeing)
+        self.tick(11.2)
+        self.session.shelters.observe(11.3, Fix(20, 35, 0, 1), False)
+        self.tick(11.4)
+        self.assertEqual(self.session.alarm.target, 15)
+        self.assertTrue(self.f.fleeing)
+
+    def test_one_alarm_per_window(self):
+        for t in (10., 12., 30.):
+            self.session.alarm.grabbed(t, 20)
+        self.assertEqual([k for k, _ in self.events].count("alarm_start"), 1)
+
+    def test_taught_bends_do_not_prevent_the_way_back(self):
+        for n in self.f.route.nodes[18:]:
+            n.heading += 70
+        self.start(15)
+        self.assertEqual(self.session.alarm.target, 15)
+
     def test_reverse_corridor_rejects_unsuitable_path(self):
         self.f.route.nodes[17].tap = "e"
         self.start(15)
@@ -106,7 +143,8 @@ class AlarmIntegration(unittest.TestCase):
         self.assertTrue(self.f.fleeing)
 
     def test_far_shelter_not_selected(self):
-        self.start(0)
+        with patch("bot.hiding.ALARM_RANGE", 18):
+            self.start(0)
         self.assertIsNone(self.session.alarm.target)
         self.assertFalse(self.f.fleeing)
         self.assertIn("alarm_skip", [k for k, _ in self.events])
@@ -166,9 +204,9 @@ class AlarmIntegration(unittest.TestCase):
         self.assertEqual(sum(k == "hide_start" for k, _ in self.events), 1)
 
     def test_nonplaying_detector_gap_no_alarm(self):
-        self.tick(10., enemies=enemy("guard", height=.95))
-        self.tick(10.2, enemies=enemy("guard", height=.95), playing=False)
-        self.tick(10.4, enemies=enemy("guard", height=.95))
+        self.tick(10., enemies=enemy("guard", height=.92))
+        self.tick(10.2, enemies=enemy("guard", height=.92), playing=False)
+        self.tick(10.4, enemies=enemy("guard", height=.92))
         self.assertFalse(self.session.alarm.active)
 
     def test_visual_chase_supersedes_plan(self):
@@ -196,7 +234,7 @@ class AlarmIntegration(unittest.TestCase):
         f.check = (20, 12.)
         self.session.shelters.nodes.add(20)
         for t in (10., 10.2, 10.4):
-            self.assertEqual(self.tick(t, hide=True, enemies=enemy("guard", height=.95))[1], {"e"})
+            self.assertEqual(self.tick(t, hide=True, enemies=enemy("guard", height=.92))[1], {"e"})
         self.assertEqual(self.tick(10.7, hide=True)[1], set())
         self.assertFalse(self.session.hiding.active)
         self.assertEqual(f.history.pending, {20})

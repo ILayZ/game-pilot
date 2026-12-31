@@ -249,23 +249,23 @@ class ShelterMemory:
             return None
         return int(f.place)
 
-    def _reverse_corridor(self, f, target, origin):
+    def _reverse_corridor(self, f, target, origin, bend=SHARP * 3):
         corridor = f.route.nodes[target:origin + 1]
         # Exactly the existing escape gate, shared by GP-19 and GP-25.
         return (not any(n.tap or not n.hold <= {"w", "shift"} for n in corridor[1:]) and
-                not any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > SHARP * 3
+                not any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > bend
                         for n in corridor))
 
-    def reverse_target(self, f, origin, distance=SHELTER_RANGE):
+    def reverse_target(self, f, origin, distance=SHELTER_RANGE, bend=SHARP * 3):
         return next((i for i in sorted(self.nodes, reverse=True)
                      if f.start <= i < origin and origin - i <= distance
-                     and self._reverse_corridor(f, i, origin)), None)
+                     and self._reverse_corridor(f, i, origin, bend)), None)
 
     def alarm_target(self, f, now):
         origin = self._origin(f, now)
         if origin is None or f.search or f.recovery or f.relock:
             return None
-        reverse = self.reverse_target(f, origin, ALARM_RANGE)
+        reverse = self.reverse_target(f, origin, ALARM_RANGE, ALARM_BEND)
         # Forward movement uses the ordinary follower, but cannot take a
         # shortcut across a taught interaction (even one already confirmed).
         forward = next((i for i in sorted(self.nodes)
@@ -341,10 +341,12 @@ class ShelterMemory:
 
 # GP-25: one catch episode, one fixed danger window. Detector source times
 # are distinct; repeated polling of the same result cannot create an alarm.
-ALARM_RANGE = SHELTER_RANGE
+ALARM_RANGE = 22          # узлов: столько пробегаем за побег (4,5 с)
+ALARM_BEND = 180.         # назад бежим по показанной дороге, поэтому повороты на ней не мешают
 ALARM_WINDOW = 35.
 ALARM_APPROACH = 8.
 ALARM_FRESH = .6
+ALARM_GRAB = 6.          # то же после захвата: ещё 1-2 с игра не слушает ввод
 ALARM_LOCATE = 4.        # the guard covers the screen: the place is usually known again in about 2 s
 
 
@@ -388,11 +390,18 @@ class GuardAlarm:
         self.first = None
         if self.active or at < self.cooldown_until:
             return
-        self.until, self.locate_until = at + ALARM_WINDOW, at + ALARM_LOCATE
+        self._start(now, at, node, ALARM_LOCATE, angle=guard.angle, height=guard.height)
+
+    def grabbed(self, now, node):
+        """Охранник схватил: тревога точно поднята, вторая проверка детектора не нужна."""
+        if not self.active and now >= self.cooldown_until:
+            self._start(now, now, node, ALARM_GRAB, reason="guard_grab")
+
+    def _start(self, now, at, node, locate, **data):
+        self.until, self.locate_until = at + ALARM_WINDOW, at + locate
         self.cooldown_until = self.until
         self.decided = False
-        self.log("alarm_start", time=now, source_time=at, node=round(node, 1),
-                 angle=guard.angle, height=guard.height, until=self.until)
+        self.log("alarm_start", time=now, source_time=at, node=round(node, 1), until=self.until, **data)
 
     def undecided(self, f, memory, now, playing):
         """No reliable place yet: keep walking the route and choose a little later."""
