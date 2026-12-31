@@ -120,6 +120,48 @@ class AlarmIntegration(unittest.TestCase):
         self.assertEqual(self.session.alarm.target, 15)
         self.assertTrue(self.f.fleeing)
 
+    def test_steps_sideways_when_the_prompt_is_not_visible(self):
+        """Подсказка зависит от расстояния до укрытия, а не от взгляда."""
+        self.start(20)
+        keys = [tuple(self.tick(10.3 + i * .1)[1]) for i in range(30)]
+        self.assertEqual(keys[0], ("s",))          # сначала назад: чаще всего проскочили
+        self.assertGreaterEqual(keys.count(("d",)), 8)
+        self.assertGreaterEqual(keys.count(("a",)), 8)
+        self.tick(13.3, hide=True)
+        self.assertEqual(self.tick(13.5, hide=True)[1], {"e"})
+
+    def test_aims_at_the_middle_of_the_places_where_the_prompt_was_seen(self):
+        self.session.shelters.nodes.update({12, 13, 15, 16, 17})
+        self.start(14)
+        self.assertEqual(self.session.alarm.target, 15)
+
+    def test_takes_a_shelter_met_on_the_way(self):
+        """Свободного укрытия рядом не знали, но подсказка попалась сама. Позже 20 с уже не прячемся."""
+        for late, key in ((11., {"e"}), (31., {"w"})):
+            with self.subTest(late=late):
+                self.setUp()
+                self.session.alarm.grabbed(10., 20)
+                self.session.alarm.decided = True
+                self.tick(late, hide=True)
+                self.assertEqual(self.tick(late + .2, hide=True)[1], key)
+
+    def test_one_unclear_frame_does_not_cancel_the_plan(self):
+        self.start(15)
+        self.tick(10.3, playing=False)
+        self.assertEqual(self.session.alarm.target, 15)
+        for i in range(17):
+            self.tick(10.4 + i * .1, playing=False)
+        self.assertIsNone(self.session.alarm.target)
+
+    def test_runs_until_the_shelter_and_not_only_for_the_usual_escape(self):
+        self.start(15)
+        self.f.place, self.f.turning_away = 19., False
+        for i in range(70):              # на самом деле бежим медленнее, чем при показе
+            self.f.place = 19. - i * .04
+            self.tick(10.3 + i * .1)
+        self.assertEqual(self.session.alarm.target, 15)
+        self.assertLess(self.f.at, self.f.flee_until)
+
     def test_one_alarm_per_window(self):
         for t in (10., 12., 30.):
             self.session.alarm.grabbed(t, 20)
@@ -160,10 +202,10 @@ class AlarmIntegration(unittest.TestCase):
 
     def test_forward_missing_prompt_bounded(self):
         self.start(20)
-        for t in (10.4, 11., 12., 12.5, 13.):
+        for t in (10.4, 11., 12., 13., 13.5, 13.8):
             self.tick(t)
         self.assertIsNone(self.session.alarm.target)
-        self.assertEqual(self.tick(13.2)[1], {"w"})
+        self.assertEqual(self.tick(14.)[1], {"w"})
         self.assertFalse(self.session.hiding.active)
 
     def test_alarm_waits_until_35_seconds_or_hard_limit(self):

@@ -29,14 +29,14 @@ from bot.reflex import ReflexObserver, playing, watch_open
 from bot.shelter_watch import ShelterWatch
 from bot.enemies import CHASE_SURE, Detector, Watcher
 from bot.hiding import (RouteHiding, ShelterMemory, GuardAlarm, THREAT_MEMORY,
-                        MEMORY_NEAR, SHELTER_LOOK, SHELTER_TURN)
+                        MEMORY_NEAR, ALARM_BLINK, ALARM_NEAR, ALARM_PASSING, ALARM_PROBE, ALARM_WINDOW)
 from bot.tracking import Tracker
 from bot.patrol import Patrol
 from bot.latency import Cadence, Profile, RunWriter
 from bot.series_control import cancelled, reason as stop_reason, request as request_stop
 from bot.reflex import playing as series_playing
 from bot.recorder import Recorder, RecordedInput
-from bot.route import Follower, Matcher, Route, TURN_SPEED, small
+from bot.route import Follower, Matcher, Route, small
 from bot.route_graph import GRAPH_FILE, GraphError, RouteGraph
 from bot.graph_playback import GraphRoutes, GraphRun
 from bot.west_arcade import Mission, Resume
@@ -672,54 +672,60 @@ class Session:
                 self._alarm_abort(f, now, "press_pending" if pending else "visual_priority")
             return False, None
         if not reflex or not reflex.playing:
-            if a.target is not None:
-                self._alarm_abort(f, now, "not_playing")
-            elif not a.decided:
-                a.skip(now, f, "not_playing")
+            a.unseen = now if a.unseen is None else a.unseen
+            if now - a.unseen >= ALARM_BLINK:
+                if a.target is not None:
+                    self._alarm_abort(f, now, "not_playing")
+                elif not a.decided:
+                    a.skip(now, f, "not_playing")
             return False, None
+        a.unseen = None
         if not a.decided:
             a.select(f, self.shelters, now)
             if a.reverse:
                 f.flee(now)
                 # Same retreat mechanics and same checked corridor as GP-19.
         if a.target is None:
-            return False, None
-        if now >= a.deadline or f.off_route or (a.reverse and not f.fleeing):
+            # До укрытия не дойти или его не нашли, но подсказка попалась по дороге.
+            passing = reflex.hide_prompt and now < a.until - ALARM_WINDOW + ALARM_PASSING and not self.hiding.blocked
+            return (True, Command()) if passing else (False, None)
+        prompt = reflex.hide_prompt and not self.hiding.blocked      # подсказка уже есть: дать время нажать
+        if now >= a.deadline and not prompt or f.off_route or (a.reverse and not f.fleeing):
             self._alarm_abort(f, now, "approach_timeout_or_lost")
             return False, None
+        if a.reverse and a.look_until is None:      # обычный побег короче: бежим, пока не добежим до укрытия
+            f.flee_until = max(f.flee_until, min(now + .3, a.deadline))
         if a.reverse and f.turning_away:
             return False, None
-        if abs(a.target - f.place) > MEMORY_NEAR:
-            if (a.reverse and f.place < a.target or not a.reverse and f.place > a.target):
+        if abs(a.target - f.place) > ALARM_NEAR and not reflex.hide_prompt and a.look_until is None:
+            passed = a.reverse and f.place < a.target or not a.reverse and f.place > a.target
+            if passed and abs(a.target - f.place) > MEMORY_NEAR:
                 self._alarm_abort(f, now, "passed")
-            return False, None
+            if not passed or a.target is None:
+                return False, None
         # Forward: keep following until the taught target or its live prompt.
         # Reverse: brake near the target rather than overshooting it.
-        if not a.reverse and f.place < a.target and not reflex.hide_prompt:
+        if not a.reverse and f.place < a.target and not reflex.hide_prompt and a.look_until is None:
             return False, None
         if a.look_until is None:
-            a.look_until = now + SHELTER_LOOK
-            a.last_look, a.turned = now, 0.
-        if now >= a.look_until:
+            a.look_until = now + sum(seconds for _, seconds in ALARM_PROBE)
+            a.deadline = max(a.deadline, a.look_until + .1)
+        if now >= a.look_until and not prompt:
             self._alarm_abort(f, now, "prompt_missing")
             return False, None
         # Brake only within the bounded look window; RouteHiding alone may
         # press E, and only after two stable live prompt observations.
         f.pause_walk(now)
-        if reflex.hide_prompt or threat is not False:
-            return True, Command()
-        # As in ShelterMemory.seek, take at most a 60-degree look at the
-        # taught direction, and never turn on an unknown/visible threat.
-        dt = max(0., min(now - a.last_look, .3))
-        a.last_look = now
-        wanted = (f.route.nodes[a.target].heading - f.heading + 180) % 360 - 180
-        limit = min(TURN_SPEED * dt, SHELTER_TURN - a.turned)
-        turn = max(-limit, min(limit, wanted))
-        a.turned += abs(turn)
-        f.heading += turn
         if f.recovery:
             f.recovery.previous = None
-        return True, Command(turn=turn)
+        if reflex.hide_prompt:
+            return True, Command()
+        left = a.look_until - now
+        for key, seconds in reversed(ALARM_PROBE):
+            if left <= seconds:
+                return True, Command(frozenset({key}))
+            left -= seconds
+        return True, Command()
 
     def _yaw(self, at):
         """Куда повёрнута камера на кадре, снятом в момент at."""

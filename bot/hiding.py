@@ -256,19 +256,28 @@ class ShelterMemory:
                 not any(abs((n.heading - corridor[-1].heading + 180) % 360 - 180) > bend
                         for n in corridor))
 
-    def reverse_target(self, f, origin, distance=SHELTER_RANGE, bend=SHARP * 3):
+    def reverse_target(self, f, origin, distance=SHELTER_RANGE):
         return next((i for i in sorted(self.nodes, reverse=True)
                      if f.start <= i < origin and origin - i <= distance
-                     and self._reverse_corridor(f, i, origin, bend)), None)
+                     and self._reverse_corridor(f, i, origin)), None)
 
     def alarm_target(self, f, now):
         origin = self._origin(f, now)
         if origin is None or f.search or f.recovery or f.relock:
             return None
-        reverse = self.reverse_target(f, origin, ALARM_RANGE, ALARM_BEND)
+        # Подсказку видели на нескольких узлах подряд: укрытие ближе всего к середине.
+        groups = []
+        for i in sorted(self.nodes):
+            if groups and i - groups[-1][-1] <= MEMORY_NEAR:
+                groups[-1].append(i)
+            else:
+                groups.append([i])
+        middles = [g[len(g) // 2] for g in groups]
+        reverse = next((i for i in reversed(middles) if f.start <= i < origin and origin - i <= ALARM_RANGE
+                        and self._reverse_corridor(f, i, origin, ALARM_BEND)), None)
         # Forward movement uses the ordinary follower, but cannot take a
         # shortcut across a taught interaction (even one already confirmed).
-        forward = next((i for i in sorted(self.nodes)
+        forward = next((i for i in middles
                         if origin <= i < len(f.route.nodes) and i-origin <= ALARM_RANGE
                         and not any(n.tap for n in f.route.nodes[origin:i+1])), None)
         candidates = [i for i in (forward, reverse) if i is not None]
@@ -341,7 +350,11 @@ class ShelterMemory:
 
 # GP-25: one catch episode, one fixed danger window. Detector source times
 # are distinct; repeated polling of the same result cannot create an alarm.
-ALARM_RANGE = 22          # узлов: столько пробегаем за побег (4,5 с)
+ALARM_RANGE = 26          # узлов: около 5 с бега по показанной дороге
+ALARM_NEAR = 1            # узел: ближе не подходим, дальше пробуем шагами вбок
+ALARM_BLINK = 1.5         # с: вплотную к тёмной стене кадр похож на «не игру», план из-за этого не бросаем
+ALARM_PASSING = 20.       # с после тревоги: прячемся и у подсказки, встреченной по дороге
+ALARM_PROBE = ("s", .8), ("d", .6), ("a", 1.2), ("d", .6)     # подсказка зависит от расстояния, а не от взгляда: шаг назад, если проскочили, потом вбок и обратно
 ALARM_BEND = 180.         # назад бежим по показанной дороге, поэтому повороты на ней не мешают
 ALARM_WINDOW = 35.
 ALARM_APPROACH = 8.
@@ -362,6 +375,7 @@ class GuardAlarm:
         self.target = self.deadline = self.look_until = None
         self.reverse = self.hiding = False
         self.decided = False
+        self.unseen = None      # с какого времени кадр не похож на игру
 
     @property
     def active(self):
