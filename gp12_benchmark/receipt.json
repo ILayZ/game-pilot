@@ -1,0 +1,293 @@
+{
+ "pilot": "GP-12-3way v1",
+ "issue": "ILayZ/game-pilot#12",
+ "test_plan_comment": 8235510081,
+ "benchmark_comment": 8239228526,
+ "decision_comment": 8243123464,
+ "base": "9cd09b141a6ac77b45b36f699edfa5c5a6e96ef5",
+ "frozen": {
+  "A": {
+   "agent": "Dot",
+   "pr": 91,
+   "sha": "43dcb49257bd4f6546c4c297e7bbc89fbe4b9214"
+  },
+  "B": {
+   "agent": "Astra",
+   "pr": 97,
+   "sha": "e6271978bb93e4072992d3207fd7d15757947ed0"
+  },
+  "C": {
+   "agent": "Claude Cloud (Game Pilot)",
+   "pr": 92,
+   "sha": "3a2427b9622ff92c71d44461e6c064ca23ad79c8"
+  }
+ },
+ "environment": {
+  "python": "3.12.3",
+  "numpy": "1.26.4",
+  "opencv": "4.8.1",
+  "scipy": "1.14.1",
+  "psutil": "5.9.8",
+  "cpu_count": 4,
+  "total_ram_mb": 7997,
+  "cv2_threads": 1
+ },
+ "dev_seeds": [
+  1201,
+  1202,
+  1203
+ ],
+ "holdout_seeds": [
+  1207,
+  1211,
+  1213
+ ],
+ "scenarios": [
+  "textures",
+  "repeating",
+  "yaw-shift",
+  "foreground",
+  "stale-masks",
+  "drift",
+  "sharp-turns",
+  "blackout",
+  "cut-no-anchor",
+  "occlusion-recovery"
+ ],
+ "denominators": {
+  "frames_per_candidate": 10800,
+  "valid_frames": 9000,
+  "negative_frames": 1800,
+  "valid_per_seed": 3000,
+  "negative_per_seed": 600,
+  "negative_breakdown_per_seed": {
+   "blackout": 300,
+   "cut-no-anchor": 200,
+   "occlusion-recovery": 100
+  },
+  "valid_breakdown_per_seed": {
+   "textures": 300,
+   "repeating": 300,
+   "yaw-shift": 300,
+   "foreground": 300,
+   "stale-masks": 300,
+   "drift": 900,
+   "sharp-turns": 300,
+   "cut-no-anchor": 100,
+   "occlusion-recovery": 200
+  },
+  "sequences_per_candidate": 30,
+  "fixable_sequences": 24,
+  "fixable_definition": "scenarios 1-7 and 10 (blackout and cut-no-anchor excluded)",
+  "repetitions": "3, one run per hold-out seed (1207, 1211, 1213) in that order — distinct fixture sets, not identical-frame repeats",
+  "angle_error_denominator": "9000 (every valid frame had a correct fix)",
+  "correction": "The posted report's findings bullet first said 8,700 valid frames; corrected to 9,000 (the setup line already said 9,000). 9,000 + 1,800 = 10,800."
+ },
+ "metrics_pooled_holdout": {
+  "BASE": {
+   "false_valid": 0,
+   "false_negative": 8,
+   "span_violations": 0,
+   "weak_fixes": 0,
+   "correct_share": 1.0,
+   "angle_p50_deg": 0.44,
+   "angle_p95_deg": 1.755,
+   "losses": 0,
+   "failed_sequences": 0,
+   "reacquisition_mean_s": 3.37,
+   "wall_p50_ms": 127.16,
+   "wall_p95_ms": 149.42,
+   "cpu_p95_ms": 146.37,
+   "rss_max_mb": 815
+  },
+  "A": {
+   "false_valid": 0,
+   "false_negative": 0,
+   "span_violations": 0,
+   "weak_fixes": 0,
+   "correct_share": 1.0,
+   "angle_p50_deg": 0.45,
+   "angle_p95_deg": 1.758,
+   "losses": 0,
+   "failed_sequences": 0,
+   "reacquisition_mean_s": 3.37,
+   "wall_p50_ms": 173.29,
+   "wall_p95_ms": 190.21,
+   "cpu_p95_ms": 188.77,
+   "rss_max_mb": 815
+  },
+  "B": {
+   "false_valid": 0,
+   "false_negative": 0,
+   "span_violations": 0,
+   "weak_fixes": 0,
+   "correct_share": 1.0,
+   "angle_p50_deg": 0.44,
+   "angle_p95_deg": 1.769,
+   "losses": 0,
+   "failed_sequences": 0,
+   "reacquisition_mean_s": 3.37,
+   "wall_p50_ms": 8.23,
+   "wall_p95_ms": 133.99,
+   "cpu_p95_ms": 133.42,
+   "rss_max_mb": 844
+  },
+  "C": {
+   "false_valid": 0,
+   "false_negative": 0,
+   "span_violations": 0,
+   "weak_fixes": 0,
+   "correct_share": 1.0,
+   "angle_p50_deg": 0.46,
+   "angle_p95_deg": 1.71,
+   "losses": 0,
+   "failed_sequences": 0,
+   "reacquisition_mean_s": 3.37,
+   "wall_p50_ms": 10.82,
+   "wall_p95_ms": 140.98,
+   "cpu_p95_ms": 140.26,
+   "rss_max_mb": 816
+  }
+ },
+ "per_seed_spread": {
+  "angle_p95_deg": {
+   "BASE": [
+    1.681,
+    1.75,
+    1.839
+   ],
+   "A": [
+    1.716,
+    1.754,
+    1.819
+   ],
+   "B": [
+    1.671,
+    1.765,
+    1.856
+   ],
+   "C": [
+    1.69,
+    1.703,
+    1.753
+   ]
+  },
+  "wall_p95_ms": {
+   "BASE": [
+    150.06,
+    148.26,
+    148.65
+   ],
+   "A": [
+    190.25,
+    189.07,
+    191.32
+   ],
+   "B": [
+    132.9,
+    132.82,
+    135.06
+   ],
+   "C": [
+    140.98,
+    139.8,
+    142.83
+   ]
+  }
+ },
+ "gates": {
+  "1_zero_false_negatives": {
+   "A": "PASS",
+   "B": "PASS",
+   "C": "PASS"
+  },
+  "2_false_valid_le_baseline": {
+   "A": "PASS",
+   "B": "PASS",
+   "C": "PASS"
+  },
+  "3_correct_share_ge_baseline": {
+   "A": "PASS",
+   "B": "PASS",
+   "C": "PASS"
+  },
+  "4_angle_p95_le_baseline_1.755": {
+   "A": "FAIL (1.758)",
+   "B": "FAIL (1.769)",
+   "C": "PASS (1.710)"
+  },
+  "5_reacquisition_le_baseline": {
+   "A": "PASS",
+   "B": "PASS",
+   "C": "PASS"
+  },
+  "overall": {
+   "A": "FAIL",
+   "B": "FAIL",
+   "C": "PASS"
+  }
+ },
+ "verdict": "Strict protocol: only C passes all five gates. Owner decision (comment 8243123464): strict verdict stands, winner is C (Claude Cloud, PR #92). The noise rule was NOT extended to gate 4.",
+ "fixture_sha256": {
+  "1201/textures": "9a88d745d1861068ccd1cdf901a26c20c0fb8fc6b62bc72f9b7145b2f0210269",
+  "1201/repeating": "16bf0c6d924cfe371042b2740f6a511006ce2486ec23ca7ad156f0b7d74f7c69",
+  "1201/yaw-shift": "da9f9734ea64cb3ce5ec5c74ab970749c2e441ebafba1148ca82a79ecf025241",
+  "1201/foreground": "8cc5d7d9852ac9be1ec864f984bbbef663f0b47306cdf036204a0b1d2f22b8b9",
+  "1201/stale-masks": "99528bcc6594d6fe7f11de8c00f6e7238bd8b8f462f35c4508a93c149caadd90",
+  "1201/drift": "2617243980572e699d8ebb7bb808933b514223e0ca07dbc543372724a317cd77",
+  "1201/sharp-turns": "a3666a903489f85efd97ec6b16a70bb60b90c2f42ee91523d38383d83c9b40a8",
+  "1201/blackout": "b15046eae7ae6444849343c860eff03daf385315ed5b935b799a507f00bee916",
+  "1201/cut-no-anchor": "80764861c8403b34964eaf278c873666e8076a1899efb918e0b3514dcaa90ad5",
+  "1201/occlusion-recovery": "3fccee4f1d59a05c29566ec02d8623085db8a58a95fccf5d33523f4c47c507bc",
+  "1202/textures": "5de3a69ab45454de58768dae079f98d62b85c4b568709ca3efff8261d1ecab61",
+  "1202/repeating": "a08c46919909b9492997b32812a5b5ac818b9771ac387b4a7aa883ceeae5ac93",
+  "1202/yaw-shift": "d5630a335afc8660b7965a8e92efad5b1ee975cf125d36581d71300820d4c6fc",
+  "1202/foreground": "c11cc70a603e2a58b3986c996b3846beb8f3ad6c814365e98ae0d9d3acd84c25",
+  "1202/stale-masks": "067da3cb033a931858b8cc00d0a800ae0b8f6dbe4e0e140c5f616c61b16c52b5",
+  "1202/drift": "025785ce94d586e68ff340dbd9dab675c41833bf5ed5d449b5e0dd9012081a1b",
+  "1202/sharp-turns": "75fc6c60e0b5a6c0ab10490ac0b5b0d5f427b534594b4660f272d181fe30dac7",
+  "1202/blackout": "c3e380747e4499cdd219bd2168926281181182355bedcff4387ff990caa605d5",
+  "1202/cut-no-anchor": "ba124dcd44ed2060a925e7c5dd1550199748c4ae36ca8ee4998b09f6cee6e385",
+  "1202/occlusion-recovery": "971fbede3299293ab338f918b400cb660b1d29042b286b296aa5b565db896dd3",
+  "1203/textures": "d013b5c55f025ce2dadb1207ccd998d67bcd25cf5b48b8366d7c2b60011304bd",
+  "1203/repeating": "0a1796180b7f4375721d44c7399dce22f0745d8aafb1aa708833ab7322280327",
+  "1203/yaw-shift": "46c35c4f06336518660e76c61b7c6936ec23643bf3043347bdb4fdcc51e8605d",
+  "1203/foreground": "eba93654f6a192088fe242642f940b403d84867280fc62db73874be8b90c1810",
+  "1203/stale-masks": "fd10557dc64f0b13dd41d59147e467168e442f731ad078315e7e8e21bf79e430",
+  "1203/drift": "b87bbbce16852ff9ab5c2479be28104a1fd8a8d1d5f8168aa3ec9a362913e0e0",
+  "1203/sharp-turns": "2e12954839b9152a49362bb76dd899f58e9808a7552fc88065fd0a7a29fac8ab",
+  "1203/blackout": "0b73782e3aebc29ce9247fc7cb44392cc8b48f71b5ca5644c0febb4df8376feb",
+  "1203/cut-no-anchor": "a3d3454ec614e9edc5e4d2278e265dcdb9d26aac4236cb8533f5936aa6c2982a",
+  "1203/occlusion-recovery": "feaeedc87c73d80fe2bebc044a01be7893dfd3619e643f266a2f24fd6296919d",
+  "1207/textures": "9338ca62f2e849717f7a6fa4a66b024a59b57326eba4ef3b28ac7442611fc88a",
+  "1207/repeating": "ce687466e37777ddb52117afd66914f94d490e3700d0b4301d5642352ec5c793",
+  "1207/yaw-shift": "cdb58922eb0662829d1f0fdc218cac60e9621a8119ec5065818c561e66ad1a83",
+  "1207/foreground": "efa9245bf32fdb69b17dbb26e47764d484108a03a20dd0e9e03c2c98017717b1",
+  "1207/stale-masks": "896965ef9c43eb3b7b86922b03bad62c299bf939e3e9bc9d8eb36179c48bd3ec",
+  "1207/drift": "6975a4ae5a930d1853600c2057096613df516910a9197d1d319abeba635f57f9",
+  "1207/sharp-turns": "c6e10064d7bdc6c24d0a976650e19b239f4dc8c24ade2adb6b3ac89289d3dcab",
+  "1207/blackout": "263b60b5ea8ba8ccb38849df422ad90ac358bd6c5bba8ba7fc3e45f6f3944513",
+  "1207/cut-no-anchor": "f6761e4e1c33f31312405f2f33899344abe9302a4efa43f4e32a6f8fbf69a766",
+  "1207/occlusion-recovery": "be7a26a5c5b20910c853abeebb8333f02c47304cf80f90ae5b3d7cd0540b2e89",
+  "1211/textures": "8fd9fd5dea3757e2caf22a616c8da122103a56ebed1f897e05bb2c028a36c188",
+  "1211/repeating": "bd802d7cf580bec887bd82d9f49c9f4cc1d64fefa77d6fc2d8bad9e0a8665237",
+  "1211/yaw-shift": "e2ee847f1101b466ae58c1ed06cd860351f7c83e38a0eae03e60172e71720284",
+  "1211/foreground": "32e27f12f45b79f9b4a83ddea17fe0710d42a97dcafac4423744801555d4fa1b",
+  "1211/stale-masks": "1a0f1eeda5f22ccfb3b44c1cb915ca38c3600f74a6b7fd1b782894fc6a5ca2c2",
+  "1211/drift": "eac7308d42ca3b500861e84d462dcde2ae6c606b3ecd8b391954102f7a89d41d",
+  "1211/sharp-turns": "ea740a74fa7015ffd59d0c954a95f11ec1bdf9c773fd46ef0eab6ab0c1087f33",
+  "1211/blackout": "899702c750b795002ea82870b3bc00bde871049e5d5bceb1edf47be3a0520892",
+  "1211/cut-no-anchor": "76825f75b345720f4cae467bd6460530e1c6354351b01c9fed6383fee4e482de",
+  "1211/occlusion-recovery": "c88b80b4052f5b14eb7f775ec148341baedf5a861681ef3ec689d2835bcc9cc8",
+  "1213/textures": "8646c03e24268c3c222a3bb2d560e4e037a8dbd9cf4c7828da664fd9b9ba5079",
+  "1213/repeating": "21691ba6fe9364f369224c3a485db679f2540c6e9f2350d0ac6d02109cd08159",
+  "1213/yaw-shift": "237f43ba0f99599ca7a00b14ef3d54146dd35c684b14b2f7d83876acabf892c0",
+  "1213/foreground": "73953b76d191d1dca951733390be18f598e708419bc54a3c5228a7ece003a03c",
+  "1213/stale-masks": "6804c43244d898cef59efc5d82cfac30d1eac372fbf3e56718bc079b061ef8ef",
+  "1213/drift": "e56a2041231ec8f3726eb06549973e6dded23e33097050a6bab1620d1f83983b",
+  "1213/sharp-turns": "405d15b36fc32be6e4adeb6939dacafcb1973c3932f39e987240ab932f820313",
+  "1213/blackout": "74503f74a54f01309c27c23d70967cc368102f8882ef0b12315e5d056bc2d933",
+  "1213/cut-no-anchor": "daa400985cfbf629c2e8289cc0a4424355b4ed6745f08231494a8514a8845dcc",
+  "1213/occlusion-recovery": "95d43f2cbca17f224eb12ef61dc534ca2a749ea00277815b535ce67d18fe5f6f"
+ }
+}
