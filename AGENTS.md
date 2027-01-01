@@ -4,6 +4,7 @@
 
 ## Порядок
 - Какую задачу брать и поправки к описаниям: [docs/TASKS.md](docs/TASKS.md). Читать до начала работы.
+- Кто проверяет, кто сливает и как выбираем из нескольких вариантов: [docs/WORKFLOW.md](docs/WORKFLOW.md).
 - `main` должен проходить тесты. Своя работа идёт в ветке, потом pull request.
 - Перед отправкой: `python -m unittest discover -s tests -t .`
 - Те же тесты GitHub сам запускает на каждый pull request (Windows, Python 3.11). Красный не сливаем.
