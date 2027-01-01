@@ -24,14 +24,14 @@ class Enemy:
     box: tuple         # x, y, x2, y2 в долях кадра
 
 
-def rejected(e, names):
+def rejected(e, names, far=FAR):
     if e.name not in names:
         return "class"
     if e.sure < CHASE_SURE:
         return "confidence"
     if abs(e.angle) >= AHEAD:
         return "angle"
-    if not FAR < e.height < NEAR:
+    if not far < e.height < NEAR:
         return "height"
     return None
 
