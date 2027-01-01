@@ -69,6 +69,7 @@ CONFIRM = 2.5          # с после нажатия: столько ждём, 
 AIM_NODES, AIM_STEP = 3, 30     # узлов до кнопки, по которым её узнаём; градусы между взглядами, когда нажали мимо
 TRIES = 3              # полных нажатий без ответа: дальше маршрут не идём
 FLEE, CALM = 4.5, 5.0    # с: от врага бежим назад по пути, потом стоим лицом к нему и ждём
+UNSETTLED = 8          # градусов: столько повернули, а виден ли поворот на экране, неизвестно: курс по кадру не правим
 GAIN = 6.0             # доля ошибки курса, исправляемая за секунду
 
 
@@ -550,6 +551,15 @@ class Follower:
             self.turns.extend(segments)
         self.turn_velocity = sent / self.turn_dt if command.smooth and ok and self.turn_dt > 0 else 0.0
 
+    def _unseen(self, now, delay):
+        """Сколько повернули, а на экране этого ещё нет."""
+        return sum(d for t, d in self.turns if t is None or now - t <= delay)
+
+    def _settled(self, now, delay):
+        """Картинка опаздывает то на 0,11 с, то на 0,2 с и больше. Сразу после быстрого поворота неясно, виден ли он:
+        поправка по старому кадру довернула бы лишнего, и камера уехала бы мимо."""
+        return sum(abs(d) for t, d in self.turns if t is not None and now - t > 0.6 * delay) <= UNSETTLED
+
     def _target_heading(self, index):
         nodes = self.route.nodes
         first = nodes[index]
@@ -663,16 +673,16 @@ class Follower:
         elif now - self.black_at < BLACK_WAIT:           # экран чёрный: стоим, пока что-то не станет видно
             self.seen_at = self.best_at = now
             return Command()
-        self.turns = [t for t in self.turns if now - t[0] <= delay]
+        self.turns = [t for t in self.turns if now - t[0] <= 2.5 * delay]
         drift = self.route.drift(fix.node) if fix and "w" in nodes[fix.node].hold else None
         before, self.raw = self.raw, None if drift is None else drift - fix.error      # поворот камеры не снос
         self.drift = self.raw if None not in (before, self.raw) and before * self.raw > 0 else None      # один замер бывает ложным
         if fix:
             self.arrival = fix
             self.seen_at, self.known = now, fix.node
-            pending = sum(d for _, d in self.turns)
-            self.heading += 0.7 * (nodes[fix.node].heading - fix.error + pending - self.heading) if abs(
-                nodes[fix.node].heading - fix.error + pending - self.heading) < 60 else 0
+            wrong = nodes[fix.node].heading - fix.error + self._unseen(now, delay) - self.heading
+            if abs(wrong) < 60 and self._settled(now, delay):
+                self.heading += 0.7 * wrong
             ahead = 1 if fix.scale > 1.08 else 0
             node = fix.node
             while node + 1 < len(nodes) and not nodes[node].hold and not nodes[node].tap and self._can_advance_stationary(node):
@@ -703,7 +713,7 @@ class Follower:
                 self.seen_at = self.best_at = self.key_until
                 return command
         if tap < len(nodes) and self.place >= tap - TAP_NEAR and self.route.matcher.prompts(nodes[tap].image):
-            command = self._reach(gray, now, dt, tap)
+            command = self._reach(gray, now, dt, tap, delay)
             if command:
                 return command
         if self._stuck(now):
@@ -911,7 +921,7 @@ class Follower:
         h = self.history
         return next((i for i in range(self.tap_from, len(self.route.nodes)) if h.needs_input(i)), len(self.route.nodes))
 
-    def _reach(self, gray, now, dt, tap):
+    def _reach(self, gray, now, dt, tap, delay=0.12):
         """Подбираемся к кнопке, пока не появится подсказка. None: ещё идём обычным путём."""
         node = self.route.nodes[tap]
         seen = self.route.matcher.prompted(gray, node.image)
@@ -932,7 +942,7 @@ class Follower:
         self.reach_seen = now if found else self.reach_seen
         away = now - self.reach_seen
         look = LOOK[int((away - 2 * REACH_BACK) / LOOK_STEP) % len(LOOK)] if away > 2 * REACH_BACK else 0     # отошли, а кнопки нет: осмотреться
-        error = found[1] - sum(d for _, d in self.turns) if found else node.heading + look - self.heading
+        error = found[1] - self._unseen(now, delay) if found else node.heading + look - self.heading
         limit = TURN_SPEED * dt
         turn = max(-limit, min(limit, error * min(1, GAIN * dt)))
         self.heading += turn
