@@ -448,6 +448,7 @@ class Follower:
         self.began, self.dodges, self.dodge_place, self.dodge, self.dodge_until = None, 0, 0.0, "a", 0.0
         self.start = int(start)    # ожидания до места старта не наши
         self.floor = int(start)    # узел последнего сделанного крутого поворота
+        self.corner, self.corner_at = -1, 0.0      # ближайший крутой поворот и когда к нему подошли
         self.raw, self.past, self.black_at = None, [], float("inf")
         self.short_node, self.short_at, self.short_for = -9, 0.0, 0.0     # до какого узла доходим и с какого времени
         self.reach_node, self.reach_at = -1, 0.0    # к какой кнопке подбираемся и с какого времени
@@ -725,6 +726,9 @@ class Follower:
             there = fix and fix.node == i - 1 and fix.scale >= 0.98       # дошли до последнего узла перед поворотом: теперь только поворачивать
             if abs(nodes[i].heading - nodes[i - 1].heading) > SHARP and (there or abs(nodes[i].heading - self.heading) < SHARP):
                 self.floor = i
+        corner = self._at_corner(fix, now)
+        if corner and corner < tap:
+            self.place, self.floor = max(self.place, float(corner)), corner
         index = int(self.place)
         if tap <= index:
             return self._press(tap, now)
@@ -894,6 +898,25 @@ class Follower:
             return None
         self.excess = float(np.log(fix.scale)) - CLOSER * (turn - 1 - fix.node)
         return turn if self.excess > OVER else None
+
+    def _at_corner(self, fix, now):
+        """Узел крутого поворота, до которого уже дошли, или None.
+
+        Последний узел перед поворотом часто узнаём чуть издалека (масштаб 0,9), и он откатывает место назад.
+        Доходим столько, сколько по масштабу осталось, и поворачиваем, а не топчемся до STALL.
+        """
+        nodes, at = self.route.nodes, int(self.place + .6)      # место качается у самого узла
+        i = next((k for k in range(max(self.floor, at - 1) + 1, min(at + 2, len(nodes)))
+                  if abs(nodes[k].heading - nodes[k - 1].heading) > SHARP), None)
+        if i is None or abs(nodes[i - 1].heading - self.heading) >= SHARP or any(n.tap or n.after for n in nodes[i:i + LOOKAHEAD + 1]):
+            self.corner = -1
+            return None
+        if self.corner != i:
+            self.corner, self.corner_at = i, now
+        if not fix or not i - 1 - BEHIND <= fix.node < i:
+            return None
+        left = i - 1 - fix.node - float(np.log(fix.scale)) / CLOSER       # узлов до поворота
+        return i if now - self.corner_at >= 1.2 * STEP * left else None
 
     def _short(self, fix, now):
         """Узел узнан, но издалека: сначала дойти до него, потом поворачивать дальше."""
