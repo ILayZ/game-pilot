@@ -27,7 +27,7 @@ from bot.profile import load, names
 from bot import scan
 from bot.reflex import ReflexObserver, playing, watch_open
 from bot.shelter_watch import ShelterWatch
-from bot.enemies import CHASE_SURE, Detector, Watcher
+from bot.enemies import CHASE_SURE, FAR, NEAR, Detector, Watcher
 from bot.hiding import (RouteHiding, ShelterMemory, GuardAlarm, THREAT_MEMORY,
                         MEMORY_NEAR, SHELTER_LOOK, SHELTER_TURN)
 from bot.tracking import Tracker
@@ -1052,6 +1052,7 @@ def main():
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--shelter-cameras", action="store_true", help="FNAF offline: смотреть камеры из укрытия")
     a.add_argument("--guard-avoid", action="store_true", help="уходить в сторону от патруля FNAF")
+    a.add_argument("--flee-from", type=float, default=FAR, help="бежать от врага, только если он крупнее этой доли высоты кадра")
     a.add_argument("--guard-timeout", type=float, default=.6, help="максимум секунд на шаг в сторону")
     a.add_argument("--eyes-hz", type=int, choices=(5, 10, 15), default=EYES_HZ)
     a.add_argument("--cv-threads", type=int, choices=range(1, 33))
@@ -1078,6 +1079,8 @@ def main():
         raise SystemExit("Задайте переменную окружения GEMINI_API_KEY")
     if a.now and not a.control:
         raise SystemExit("--now работает только вместе с --control")
+    if not FAR <= a.flee_from < NEAR:
+        raise SystemExit(f"--flee-from: от {FAR} до {NEAR}")
     if not 0 < a.guard_timeout <= 1:
         parser.error("--guard-timeout: от 0 до 1 секунды, не включая 0")
     if a.cv_threads:
@@ -1158,6 +1161,8 @@ def main():
                           audio_alert=a.audio_alert, alarm_hide=a.alarm_hide, shelter_cameras=a.shelter_cameras, smooth=a.smooth, motion_stats=motion)
         current.series_mode = bool(a.series_log)
         current.cadence = Cadence(a.eyes_hz)
+        if a.flee_from != FAR:
+            current.tracker.far = a.flee_from
         if a.guard_avoid:
             current.patrol = Patrol(a.guard_timeout)
         if a.profile_loop:

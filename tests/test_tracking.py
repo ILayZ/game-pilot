@@ -39,6 +39,13 @@ class TrackingTest(unittest.TestCase):
         self.assertTrue(c.accepted)
         self.assertIsNone(c.ttc)
 
+    def test_far_enemy_is_ignored_until_it_comes_close(self):
+        tr = Tracker({"chica"}, far=.35)
+        rows = [tr.update(t, [target(h)])[0] for t, h in ((0, .2), (.2, .3), (.4, .34), (.6, .4))]
+        self.assertEqual([r.accepted for r in rows], [False, False, False, True])
+        self.assertEqual(rows[0].reason, "height")
+        self.assertTrue(Tracker({"chica"}).update(0, [target(.2)])[0].accepted)      # по умолчанию как раньше
+
     def test_turn_duplicate_and_clip(self):
         self.see(0, target(.20))
         self.see(.1, target(.25))

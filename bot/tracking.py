@@ -58,7 +58,7 @@ class Track:
                 return inf
         return error + 3 * (1 - overlap(self.last.box, e.box)) + ratio - 1
 
-    def observe(self, at, e, names, turning, bearing):
+    def observe(self, at, e, names, turning, bearing, far=FAR):
         dt = at - self.at
         alpha = 1 - exp(-dt / .1)
         self.angle += alpha * (e.angle - self.angle)
@@ -80,10 +80,10 @@ class Track:
         ttc = self.height / self.growth if closing and usable else None
         if usable and e.sure >= CHASE_SURE:
             self.previous_strong, self.strong_at = self.strong_at, at
-        gate = rejected(e, names)
+        gate = rejected(e, names, far)
         relax = (closing and at - self.previous_strong <= 2 * GAP and self.confidence >= CHASE_SURE
                  and e.name in names and e.sure >= .55 and abs(e.angle) <= 43
-                 and FAR < e.height <= .9 and (usable or e.height >= NEAR))
+                 and far < e.height <= .9 and (usable or e.height >= NEAR))
         self.at, self.last, self.reliable, self.bearing = at, e, usable, bearing
         accepted = gate is None or relax
         reason = "strict" if not gate else "approach_" + gate if relax else gate
@@ -91,8 +91,9 @@ class Track:
 
 
 class Tracker:
-    def __init__(self, names, timeout=GAP):
-        self.names, self.timeout = names, timeout
+    def __init__(self, names, timeout=GAP, far=FAR):
+        """far: от врага мельче этой доли высоты кадра не бежим, идём своей дорогой."""
+        self.names, self.timeout, self.far = names, timeout, far
         self.tracks = {}
         self.serial, self.latest = 0, -inf
 
@@ -117,7 +118,7 @@ class Tracker:
                 self.serial += 1
                 track = Track(self.serial, at, e, e.angle, e.height, e.sure, e.angle + yaw)
                 self.tracks[self.serial] = track
-            rows.append(track.observe(at, e, self.names, turning, e.angle + yaw))
+            rows.append(track.observe(at, e, self.names, turning, e.angle + yaw, self.far))
         return rows
 
     @staticmethod
