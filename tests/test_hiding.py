@@ -216,7 +216,22 @@ class HidingTest(unittest.TestCase):
     def test_climbs_back_when_a_threat_appears_again(self):
         left = self.leave()
         self.tick(left + .2)
-        keys = [self.tick(left + .2 + .2 * i, hide=True, enemies=enemy("guard"))[1] for i in range(1, 6)]
+        keys = [self.tick(left + .2 + .2 * i, hide=True, enemies=enemy())[1] for i in range(1, 6)]
+        self.assertIn({"e"}, keys)
+
+    def test_guard_beside_the_shelter_does_not_send_the_bot_back(self):
+        """Run 100159, 1 Jan 2027: 20 re-entries beside one guard until the time ran out."""
+        left = self.leave()
+        for i in range(1, 30):
+            self.assertNotIn("e", self.tick(left + .2 * i, hide=True, enemies=enemy("guard"))[1])
+        self.assertEqual([k for k, _ in self.events].count("hide_start"), 1)
+        self.f.recovery, self.f.search, self.f.fleeing = None, 1, False      # much later the guard counts again
+        later = left + play.REHIDE + 1
+        keys = []
+        with patch.object(self.f, "step", return_value=play.Command()):
+            for i in range(5):
+                self.f.search = 1
+                keys.append(self.tick(later + .2 * i, hide=True, enemies=enemy("guard"))[1])
         self.assertIn({"e"}, keys)
 
     def test_hard_limit_and_failed_exit_stops_without_motion(self):
