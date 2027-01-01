@@ -60,6 +60,7 @@ def pressed(key) -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8001)
 
 
+REHIDE = 30.         # с после укрытия: обратно лезем только от того, кто гонится
 SEEN_AFTER = 0.17    # с: через столько поворот виден на экране (трансляция, замер вживую 0,11-0,19)
 SPIN = 30            # градусов за 0,2 с: кадр смазан, рамкам не верим
 EYES_HZ = 5     # Гц по умолчанию до замеров на ноутбуке
@@ -143,6 +144,7 @@ class Session:
         self.shelter_watch = (ShelterWatch(profile.watch_camera_tab, profile.shelter_cameras, self.log)
                               if shelter_cameras and self.hiding else None)
         self.watch_unverified = False
+        self.left_shelter_at = float("-inf")
         self.hide_threat_at = float("-inf")
         self.left_shelter = False
         self.hide_nodes = set()
@@ -553,8 +555,11 @@ class Session:
             at, enemies = self.eyes.seen
             after_watch = self.shelter_watch.closed_at if self.shelter_watch else None
             if 0 <= now - at < .6 and (after_watch is None or at > after_watch):
-                threat = any(e.name in self.profile.enemies and e.sure >= CHASE_SURE for e in enemies)
-                if threat:
+                sure = [e.name for e in enemies if e.sure >= CHASE_SURE]
+                threat = any(name in self.profile.enemies for name in sure)
+                # Только что вышли: охранник у коляски не повод лезть обратно, он не убивает.
+                calm = now - self.left_shelter_at < REHIDE
+                if any(name in (self.profile.chasers if calm else self.profile.enemies) for name in sure):
                     self.hide_threat_at = at
         reflex = self.state.reflex
         # A recovery only follows a chase, so it is a threat by itself. A plain
@@ -618,7 +623,7 @@ class Session:
         f.at = now
         if before in ("leave_wait", "hidden") and h.phase == "idle" and not h.failure:
             f.recover_after_hide(now)
-            self.left_shelter, self.hide_threat_at = True, float("-inf")
+            self.left_shelter, self.hide_threat_at, self.left_shelter_at = True, float("-inf"), now
             if self.alarm and self.alarm.hiding:
                 self.alarm.end(now, "left_shelter")
         elif before == "enter_wait" and h.phase == "idle" and not h.failure:
