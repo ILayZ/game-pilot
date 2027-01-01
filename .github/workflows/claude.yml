@@ -1,0 +1,48 @@
+name: claude
+
+# Тег @claude в комментарии, ревью или новом issue запускает Claude. Отвечает он от имени приложения Claude.
+# Запускают только комментарии владельца: под его аккаунтом пишут и все агенты.
+# Нужны приложение https://github.com/apps/claude и секрет CLAUDE_CODE_OAUTH_TOKEN.
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  claude:
+    if: >-
+      github.actor == github.repository_owner && (
+        (github.event_name == 'issues' && contains(github.event.issue.body, '@claude')) ||
+        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+        contains(github.event.comment.body, '@claude')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read        # писать Claude может только своим ключом приложения
+      pull-requests: read
+      issues: read
+      actions: read         # видеть результаты tests и replay
+      id-token: write       # получить ключ приложения Claude
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          additional_permissions: |
+            actions: read
+          claude_args: >-
+            --append-system-prompt "Отвечай по-русски и коротко. Соблюдай AGENTS.md.
+            Если просят проверить PR, код не меняй и ничего не отправляй в ветку: напиши только ошибки и нарушения задачи, каждую с файлом и строкой.
+            Закончи проверку строкой 'State: accepted | SHA: полный SHA' или 'State: changes | SHA: полный SHA'.
+            Код меняй, только когда прямо просят исправить. PR не сливай.
+            Не пиши в ответах тегов агентов с символом @."
