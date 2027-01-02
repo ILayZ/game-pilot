@@ -1,0 +1,68 @@
+# Независимый повтор серии из docs/DOOM.md: без экрана, на бесплатной машине GitHub.
+name: doom
+
+on:
+  pull_request:
+    paths: [doom_run.py, doom_protocol.json, docs/doom_series.csv, .github/workflows/doom.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash              # с pipefail: ошибка до «| tee» роняет шаг
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install vizdoom==1.3.3 numpy==1.26.4 opencv-python-headless==4.8.1.78
+      - name: Среда
+        run: |
+          mkdir -p results
+          { git rev-parse HEAD; sha256sum doom_run.py doom_protocol.json bot/*.py; grep PRETTY /etc/os-release; uname -r
+            lscpu | grep 'Model name'; nproc; echo "DISPLAY=[$DISPLAY]"; ldconfig -p | grep libudev; python -m pip freeze; } | tee results/environment.txt
+      - run: python doom_run.py teach
+      - run: python doom_run.py series --jobs 4
+      - name: Сравнить с опубликованной таблицей
+        run: |
+          python - <<'PY' | tee results/compare.txt
+          import csv
+          time = {"p50_ms", "p95_ms", "wall_s", "fps"}        # зависят от машины
+          a, b = (list(csv.DictReader(open(p, encoding="utf-8"))) for p in ("docs/doom_series.csv", "results/doom_series.csv"))
+          for name, rows in (("опубликовано", a), ("получено", b)):
+              pairs = {(r["start"], r["arm"]) for r in rows}
+              if not len(rows) == len(pairs) == 42:
+                  raise SystemExit(f"{name}: строк {len(rows)}, разных попыток {len(pairs)}, нужно 42")
+          if a[0].keys() != b[0].keys():
+              raise SystemExit(f"разные столбцы: {sorted(a[0].keys() ^ b[0].keys())}")
+          same = ends = 0
+          for x, y in zip(a, b, strict=True):
+              other = {k: (x[k], y.get(k)) for k in x if k not in time and x[k] != y.get(k)}
+              same += not other
+              ends += (x["end"], x["success"]) == (y["end"], y["success"])
+              if other:
+                  print(x["start"], x["arm"], other)
+          print(f"исход совпал: {ends} из {len(a)}, все поля кроме времени: {same} из {len(a)}")
+          if same != 42:
+              raise SystemExit("серия не повторилась")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: doom-series
+          path: |
+            results/doom_series.csv
+            results/environment.txt
+            results/compare.txt
