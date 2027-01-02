@@ -70,7 +70,7 @@ def coverage(raw, expected_sha, route, nodes):
         inventory["frames_published"] += int(published)
         inventory["frames_start_room_checked"] += int(published and checked)
         # Missing series/arm or version are not homogeneous strata.
-        if not all(row[k] for k in ("series", "arm", "main_commit")):
+        if not all(row[k].strip() for k in ("series", "arm", "main_commit")):
             inventory["unknown_stratum"] += 1
             continue
         key = (run[:8], row["main_commit"], row["series"], row["arm"])
@@ -116,7 +116,7 @@ def main(argv=None):
     try:
         raw = sys.stdin.buffer.read() if args.index == "-" else Path(args.index).read_bytes()
         result = coverage(raw, args.sha256, args.route, args.nodes)
-    except (OSError, ValueError, UnicodeError) as exc:
+    except (OSError, ValueError, UnicodeError, csv.Error) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
