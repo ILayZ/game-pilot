@@ -1,4 +1,6 @@
 """Место узнаём по миру: надпись «Нажать E» и лицо робота вплотную везде одинаковые."""
+import hashlib
+from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
@@ -81,6 +83,22 @@ class MatcherMasks(unittest.TestCase):
             self.assertEqual(old.signature, new.signature)            # память об укрытиях остаётся
             with mock.patch.object(Matcher, "features", side_effect=AssertionError("приметы уже сохранены")):
                 Route(folder, self.plain), Route(folder, self.fnaf)   # в серии варианты чередуются
+
+    def test_changed_masks_need_new_features(self):
+        args = PROFILE.fov, PROFILE.overlay, PROFILE.messages, PROFILE.hint, PROFILE.hide
+        for name in "MASKS", "HINT_MARGIN":
+            with mock.patch(f"bot.route.{name}", 99):
+                self.assertNotEqual(Matcher(*args).version, self.fnaf.version)
+                self.assertEqual(Matcher(*args, cover=False).version, Matcher(*args[:3], cover=False).version)
+
+    def test_features_saved_before_versions_are_dropped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Route.save(folder, [Node(frozenset({"w"}), 0, None, place(1))])
+            key = hashlib.md5((Path(folder) / "0000.jpg").read_bytes()).hexdigest()
+            np.savez(Path(folder) / "cache.npz", **{key + "p": np.zeros((1, 2)), key + "d": np.zeros((1, 128))})
+            Route(folder, self.fnaf)
+            with np.load(Path(folder) / "cache.npz") as saved:
+                self.assertEqual(sorted(saved.files), sorted(key + self.fnaf.version + part for part in "pd"))
 
     def test_cover_off_keeps_the_old_features(self):
         off = Matcher(PROFILE.fov, PROFILE.overlay, PROFILE.messages, PROFILE.hint, PROFILE.hide, cover=False)

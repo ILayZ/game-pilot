@@ -55,7 +55,8 @@ SHORT = 0.85           # масштаб: мельче значит, что до 
 CLOSER = 0.06          # на столько (логарифм масштаба) вид приближается за один узел бега
 OVER = 0.04            # лишнего приближения (логарифм масштаба) у поворота: проскочили
 SHORT_WAIT = 2.0       # с: столько доходим, не считая узлы
-HINT_MARGIN = 6       # пикселей вокруг подсказки: примета у её края тоже описывает буквы
+MASKS = 1              # поменяли HINT_MARGIN или маску лица в профиле: увеличьте, иначе в cache.npz останутся старые приметы
+HINT_MARGIN = 6        # пикселей вокруг подсказки: примета у её края тоже описывает буквы
 FEW = 250              # точек: меньше значит, что кадр тёмный
 PROMPT = 0.6           # сходство подсказки («Нажать E») с показанной: она на экране
 TAP_NEAR = 8           # узлов до нажатия: с этого места ждём подсказку
@@ -116,7 +117,7 @@ class Matcher:
         for x0, y0, x1, y1 in messages:
             self.world[int(y0 * SIZE[1]):int(y1 * SIZE[1]), int(x0 * SIZE[0]):int(x1 * SIZE[0])] = 0
 
-        kind = self.mask.tobytes() + repr(hint if cover else None).encode() + getattr(self.hide, "__qualname__", "").encode()
+        kind = self.mask.tobytes() + repr((MASKS, HINT_MARGIN, hint) if cover else None).encode() + getattr(self.hide, "__qualname__", "").encode()
         self.version = hashlib.md5(kind).hexdigest()[:8]    # другие маски: приметы из cache.npz не годятся
 
     def features(self, gray):
@@ -227,8 +228,8 @@ class Route:
             side = float(remember(f"{keys[i]}{keys[i + SIDE_AHEAD]}{matcher.version}", lambda: np.float32(
                 np.nan if (b := matcher.bearing(n.features, self.nodes[i + SIDE_AHEAD].features)) is None else b)))
             n.side = None if np.isnan(side) else side
-        if not new.keys() <= known.keys():       # приметы с другими масками на тех же кадрах храним: в серии варианты чередуются
-            np.savez(cache, **({k: v for k, v in known.items() if k[:32] in keys} | new))
+        if not new.keys() <= known.keys():       # приметы с другими масками на тех же кадрах храним: в серии варианты чередуются. Ключи без версии (33 и 64 знака) старые
+            np.savez(cache, **({k: v for k, v in known.items() if k[:32] in keys and len(k) not in (33, 64)} | new))
 
     def known_dodge(self, place):
         """С какой стороны обошли препятствие в прошлые прогоны: 1 вправо, -1 влево, None не знаем."""
