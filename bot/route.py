@@ -101,9 +101,10 @@ def small(image):
 
 
 class Matcher:
-    def __init__(self, fov=90.0, ignore=(), messages=(), hint=None, hide=None):
+    def __init__(self, fov=90.0, ignore=(), messages=(), hint=None, hide=None, cover=True):
         self.where = hint                        # доли кадра: где игра пишет подсказку к нажатию
-        self.hide = hide                         # серый кадр -> маска того, что не часть мира (лицо врага вплотную), или None
+        self.cover = cover                       # False: как раньше, надпись и лицо тоже приметы (для сравнения)
+        self.hide = hide if cover else None      # серый кадр -> маска того, что не часть мира (лицо врага вплотную), или None
         self.sift, self.clahe = cv2.SIFT_create(500, contrastThreshold=0.015), cv2.createCLAHE(3.0, (8, 8))
         self.keen = cv2.SIFT_create(1500, contrastThreshold=0.006)
         self.match, self.focal = cv2.BFMatcher(cv2.NORM_L2), SIZE[0] / 2 / np.tan(np.radians(fov / 2))
@@ -115,14 +116,14 @@ class Matcher:
         for x0, y0, x1, y1 in messages:
             self.world[int(y0 * SIZE[1]):int(y1 * SIZE[1]), int(x0 * SIZE[0]):int(x1 * SIZE[0])] = 0
 
-        kind = self.mask.tobytes() + repr(hint).encode() + getattr(hide, "__qualname__", "").encode()
+        kind = self.mask.tobytes() + repr(hint if cover else None).encode() + getattr(self.hide, "__qualname__", "").encode()
         self.version = hashlib.md5(kind).hexdigest()[:8]    # другие маски: приметы из cache.npz не годятся
 
     def features(self, gray):
         if np.percentile(gray[self.world > 0], 99.5) < BLACK:       # видна только надпись: узнавать нечего
             return np.zeros((0, 2), np.float32), None
         image, mask = self.clahe.apply(gray), self.mask
-        if self.prompts(gray):                   # надпись одна и та же в любом месте
+        if self.cover and self.prompts(gray):    # надпись одна и та же в любом месте
             x0, y0, x1, y1 = (int(v * SIZE[i % 2]) for i, v in enumerate(self.where))
             mask = mask.copy()
             mask[max(0, y0 - HINT_MARGIN):y1 + HINT_MARGIN, max(0, x0 - HINT_MARGIN):x1 + HINT_MARGIN] = 0
@@ -226,8 +227,8 @@ class Route:
             side = float(remember(f"{keys[i]}{keys[i + SIDE_AHEAD]}{matcher.version}", lambda: np.float32(
                 np.nan if (b := matcher.bearing(n.features, self.nodes[i + SIDE_AHEAD].features)) is None else b)))
             n.side = None if np.isnan(side) else side
-        if new.keys() != known.keys():
-            np.savez(cache, **new)
+        if not new.keys() <= known.keys():       # приметы с другими масками на тех же кадрах храним: в серии варианты чередуются
+            np.savez(cache, **({k: v for k, v in known.items() if k[:32] in keys} | new))
 
     def known_dodge(self, place):
         """С какой стороны обошли препятствие в прошлые прогоны: 1 вправо, -1 влево, None не знаем."""

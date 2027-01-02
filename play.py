@@ -1053,6 +1053,7 @@ def main():
     a.add_argument("--audio-cue", action="store_true", help="FNAF: слушать системный звук, только журнал")
     a.add_argument("--alarm-hide", action="store_true", help="FNAF offline: переждать тревогу охранника в ближайшем укрытии")
     a.add_argument("--audio-alert", action="store_true", help="FNAF offline: сигнал разрешает укрытие по живой подсказке")
+    a.add_argument("--sift-masks", action=argparse.BooleanOptionalAction, default=True, help="не узнавать место по надписи «Нажать E» и лицу робота; --no-sift-masks возвращает прежнее")
     a.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=None, help="плавная ходьба по маршруту; включена сама, --no-smooth возвращает прежнюю")
     a.add_argument("--offline", action="store_true", help="только маршрут, без Gemini")
     a.add_argument("--shelter-cameras", action="store_true", help="FNAF offline: смотреть камеры из укрытия")
@@ -1107,7 +1108,7 @@ def main():
     guide = a.guide.read_text(encoding="utf-8") if a.guide else ""
     route = None
     if a.route:
-        matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint, profile.hide)
+        matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint, profile.hide, a.sift_masks)
         if (a.route / GRAPH_FILE).exists():
             if not a.offline or a.turn_test:
                 parser.error("graph route requires --offline and cannot be used with --turn-test")
@@ -1194,7 +1195,7 @@ def main():
             session = new_session()
             if a.audio_cue or a.audio_alert:
                 session.start_audio()
-            log("start", objective=a.objective)
+            log("start", objective=a.objective, sift_masks=a.sift_masks)
         while True:
             if a.series_log and cancelled(a.series_stop_file):
                 series_reason = "f9" if stop_reason(a.series_stop_file)=="f9" else "stop_requested"

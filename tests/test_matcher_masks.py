@@ -1,6 +1,7 @@
 """Место узнаём по миру: надпись «Нажать E» и лицо робота вплотную везде одинаковые."""
 import tempfile
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -78,6 +79,14 @@ class MatcherMasks(unittest.TestCase):
             old, new = Route(folder, self.plain), Route(folder, self.fnaf)
             self.assertLess(len(new.nodes[0].features[0]), len(old.nodes[0].features[0]))
             self.assertEqual(old.signature, new.signature)            # память об укрытиях остаётся
+            with mock.patch.object(Matcher, "features", side_effect=AssertionError("приметы уже сохранены")):
+                Route(folder, self.plain), Route(folder, self.fnaf)   # в серии варианты чередуются
+
+    def test_cover_off_keeps_the_old_features(self):
+        off = Matcher(PROFILE.fov, PROFILE.overlay, PROFILE.messages, PROFILE.hint, PROFILE.hide, cover=False)
+        old = Matcher(PROFILE.fov, PROFILE.overlay, PROFILE.messages)
+        for image in with_hint(place(1)), with_face(place(1)):
+            np.testing.assert_array_equal(off.features(image)[0], old.features(image)[0])
 
 
 if __name__ == "__main__":
