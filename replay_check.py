@@ -72,7 +72,7 @@ def _start():
     from bot.route import Matcher
     cv2.setNumThreads(1)                              # процессов уже столько, сколько ядер
     profile = load("fnaf")
-    _matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)
+    _matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint, profile.hide)
     _matcher.bearing = lambda *a: None                # сторона узла для узнавания места не нужна
 
 

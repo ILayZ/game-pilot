@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from typing import Callable
 
 from .policy import Do
 
@@ -36,6 +37,7 @@ class Profile:
     overlay: tuple = ()                     # доли кадра (x0, y0, x1, y1), которые не часть мира: руки, надписи
     hint: tuple | None = None               # доли кадра: где игра пишет подсказку «нажмите E»
     messages: tuple = ()                    # доли кадра: где всплывают надписи поверх игры (на чёрном экране это не приметы)
+    hide: Callable | None = None            # серый кадр -> маска врага вплотную или None: по нему место не узнаём
     menu_bar: tuple | None = None           # BGR верхней полосы полноэкранного меню
     enemies_model: Path | None = None       # сеть, которая находит врагов (bot/enemies.py), и имена её классов
     enemies: tuple = ()

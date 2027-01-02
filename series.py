@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent
 VALID = {"mission_completed", "interaction_failed", "hide_failed", "unresolved", "caught", "route_lost", "route_done", "time_limit", "stuck"}
 NOT_FOUND = "место на маршруте не найдено"      # play.py: дорогу не нашли ни разу, route_end при этом нет
 DISRUPTED = {"focus_lost", "f9", "reload_failed", "program_failed", "pause_failed", "interrupted"}
-BOOL_FLAGS = {"--alarm-hide", "--smooth", "--no-smooth", "--shelter-cameras", "--audio-alert",
+BOOL_FLAGS = {"--alarm-hide", "--smooth", "--no-smooth", "--sift-masks", "--no-sift-masks", "--shelter-cameras", "--audio-alert",
               "--audio-cue", "--guard-avoid", "--record-failures", "--profile-loop"}
 VALUE_FLAGS = {"--eyes-hz", "--guard-timeout", "--cv-threads"}
 
@@ -36,6 +36,8 @@ def arm_flags(text):
         seen.add(flag)
         if {"--smooth", "--no-smooth"} <= seen:
             raise ValueError("--smooth и --no-smooth вместе")
+        if {"--sift-masks", "--no-sift-masks"} <= seen:
+            raise ValueError("--sift-masks и --no-sift-masks вместе")
         i += 1
         if flag in VALUE_FLAGS:
             if i >= len(args):
