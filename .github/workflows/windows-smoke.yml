@@ -2,8 +2,6 @@ name: windows-smoke
 
 # Захват и ввод бота в собственном тестовом окне. Без игры, Steam и ключей (#109).
 on:
-  push:
-    branches: [claude/cloud-runs]
   pull_request:
     paths: [bot/game.py, drive.py, windows_smoke.py, .github/workflows/windows-smoke.yml]
   workflow_dispatch:
