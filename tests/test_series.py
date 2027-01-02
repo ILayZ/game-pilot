@@ -74,6 +74,24 @@ class SeriesTest(unittest.TestCase):
             self.assertEqual(result["reason"], "three_disruptions")
             self.assertEqual(result["summary"]["A"]["n"], 0)
 
+    def test_three_losses_in_the_start_room_stop_series(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            backend = Backend(["route_lost","focus_lost","stuck","route_lost"])
+            result = series.run(root, self.config(), backend, fingerprint=fixture_fingerprint)
+            self.assertEqual((result["reason"], len(backend.calls)), ("lost_at_start", 4))
+            again = Backend()                       # без проверки человеком серия не продолжается
+            self.assertEqual(series.run(root, self.config(), again, fingerprint=fixture_fingerprint)["reason"], "lost_at_start")
+            self.assertFalse(again.calls)
+            self.assertEqual(series.run(root, self.config(), again, fingerprint=fixture_fingerprint, reset_retries=True)["reason"], "complete")
+
+    def test_losses_further_on_or_not_in_a_row_do_not_stop_series(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backend = Backend(["route_lost","route_lost","caught","route_lost","route_lost","caught"])
+            self.assertEqual(series.run(Path(folder), self.config(), backend, fingerprint=fixture_fingerprint)["reason"], "complete")
+        far = [({}, series.AttemptResult("route_lost", furthest_node=150., paused=True))] * 5
+        self.assertEqual(series._start_losses(far), 0)
+
     def test_f9_marks_current_attempt_disrupted_and_stops(self):
         with tempfile.TemporaryDirectory() as folder:
             backend = Backend(["f9"])
