@@ -55,6 +55,7 @@ SHORT = 0.85           # масштаб: мельче значит, что до 
 CLOSER = 0.06          # на столько (логарифм масштаба) вид приближается за один узел бега
 OVER = 0.04            # лишнего приближения (логарифм масштаба) у поворота: проскочили
 SHORT_WAIT = 2.0       # с: столько доходим, не считая узлы
+HINT_MARGIN = 6       # пикселей вокруг подсказки: примета у её края тоже описывает буквы
 FEW = 250              # точек: меньше значит, что кадр тёмный
 PROMPT = 0.6           # сходство подсказки («Нажать E») с показанной: она на экране
 TAP_NEAR = 8           # узлов до нажатия: с этого места ждём подсказку
@@ -100,8 +101,9 @@ def small(image):
 
 
 class Matcher:
-    def __init__(self, fov=90.0, ignore=(), messages=(), hint=None):
+    def __init__(self, fov=90.0, ignore=(), messages=(), hint=None, hide=None):
         self.where = hint                        # доли кадра: где игра пишет подсказку к нажатию
+        self.hide = hide                         # серый кадр -> маска того, что не часть мира (лицо врага вплотную), или None
         self.sift, self.clahe = cv2.SIFT_create(500, contrastThreshold=0.015), cv2.createCLAHE(3.0, (8, 8))
         self.keen = cv2.SIFT_create(1500, contrastThreshold=0.006)
         self.match, self.focal = cv2.BFMatcher(cv2.NORM_L2), SIZE[0] / 2 / np.tan(np.radians(fov / 2))
@@ -113,13 +115,23 @@ class Matcher:
         for x0, y0, x1, y1 in messages:
             self.world[int(y0 * SIZE[1]):int(y1 * SIZE[1]), int(x0 * SIZE[0]):int(x1 * SIZE[0])] = 0
 
+        kind = self.mask.tobytes() + repr(hint).encode() + getattr(hide, "__qualname__", "").encode()
+        self.version = hashlib.md5(kind).hexdigest()[:8]    # другие маски: приметы из cache.npz не годятся
+
     def features(self, gray):
         if np.percentile(gray[self.world > 0], 99.5) < BLACK:       # видна только надпись: узнавать нечего
             return np.zeros((0, 2), np.float32), None
-        image = self.clahe.apply(gray)
-        points, descriptors = self.sift.detectAndCompute(image, self.mask)
+        image, mask = self.clahe.apply(gray), self.mask
+        if self.prompts(gray):                   # надпись одна и та же в любом месте
+            x0, y0, x1, y1 = (int(v * SIZE[i % 2]) for i, v in enumerate(self.where))
+            mask = mask.copy()
+            mask[max(0, y0 - HINT_MARGIN):y1 + HINT_MARGIN, max(0, x0 - HINT_MARGIN):x1 + HINT_MARGIN] = 0
+        hidden = self.hide(gray) if self.hide else None
+        if hidden is not None:
+            mask = cv2.bitwise_and(mask, cv2.bitwise_not(hidden))
+        points, descriptors = self.sift.detectAndCompute(image, mask)
         if len(points) < FEW:                    # темно: берём и слабые приметы
-            points, descriptors = self.keen.detectAndCompute(image, self.mask)
+            points, descriptors = self.keen.detectAndCompute(image, mask)
         return np.float32([p.pt for p in points]).reshape(-1, 2), descriptors
 
     def _text(self, gray, margin=0):
@@ -205,13 +217,13 @@ class Route:
             def part(j):
                 made.extend(made or matcher.features(image))
                 return np.float32(made[j]) if made[j] is not None else np.zeros((0, 128), np.float32)
-            points, descriptors = remember(keys[-1] + "p", lambda: part(0)), remember(keys[-1] + "d", lambda: part(1))
+            points, descriptors = remember(f"{keys[-1]}{matcher.version}p", lambda: part(0)), remember(f"{keys[-1]}{matcher.version}d", lambda: part(1))
             self.nodes.append(Node(frozenset(n["hold"]), n["heading"], n.get("tap"), image, (points, descriptors if len(descriptors) else None), after=n.get("after", 0.0)))
 
         # Bind runtime shelter memory to this exact taught route and frames.
         self.signature = hashlib.sha256(route_json + b"".join(k.encode("ascii") for k in keys)).hexdigest()
         for i, n in enumerate(self.nodes[:-SIDE_AHEAD]):
-            side = float(remember(f"{keys[i]}{keys[i + SIDE_AHEAD]}", lambda: np.float32(
+            side = float(remember(f"{keys[i]}{keys[i + SIDE_AHEAD]}{matcher.version}", lambda: np.float32(
                 np.nan if (b := matcher.bearing(n.features, self.nodes[i + SIDE_AHEAD].features)) is None else b)))
             n.side = None if np.isnan(side) else side
         if new.keys() != known.keys():

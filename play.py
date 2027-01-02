@@ -1107,7 +1107,7 @@ def main():
     guide = a.guide.read_text(encoding="utf-8") if a.guide else ""
     route = None
     if a.route:
-        matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)
+        matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint, profile.hide)
         if (a.route / GRAPH_FILE).exists():
             if not a.offline or a.turn_test:
                 parser.error("graph route requires --offline and cannot be used with --turn-test")

@@ -72,7 +72,7 @@ def main():
         drive.heading = old[-1].heading if old else 0.0
         drive.window.center_cursor()
         if old:                          # встать точно по последнему кадру
-            matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint)
+            matcher = Matcher(profile.fov, profile.overlay, profile.messages, profile.hint, profile.hide)
             found = matcher.compare(matcher.features(small(drive.window.grab())), matcher.features(old[-1].image))
             print("место:", found and (found[0], round(found[1], 1), round(found[2], 2)))
             if found and found[0] >= ENOUGH and abs(found[1]) > 0.7:

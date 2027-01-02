@@ -98,7 +98,7 @@ def leave(drive):
 
 def arrive(drive, eyes):
     """Дождаться стартовой комнаты: кадр должен совпасть с первым узлом маршрута."""
-    matcher = Matcher(PROFILE.fov, PROFILE.overlay, PROFILE.messages, PROFILE.hint)
+    matcher = Matcher(PROFILE.fov, PROFILE.overlay, PROFILE.messages, PROFILE.hint, PROFILE.hide)
     start = matcher.features(cv2.imdecode(np.fromfile("routes/west_arcade/0000.jpg", np.uint8), 0))
     for _ in range(60):
         drive.check()
