@@ -9,11 +9,14 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 TITLE, OTHER, SIZE = "synthetic target window", "synthetic other window", (1152, 720)
 COLOR = (40, 120, 200)   # BGR верхней полосы
+F9_SCAN = 0x43
 LIMIT = 2.0              # с: сколько ждать ответа окна
 
 
@@ -64,18 +67,60 @@ def until(ready, limit=LIMIT):
     return None
 
 
+def f9(drive, pressed):
+    """Нажать F9 и узнать, видна ли она. Отпускается при любом исходе."""
+    from bot.game import _Key
+    drive.check()
+    try:
+        drive.input._send(1, key=_Key(0, F9_SCAN, 0x0008, 0, 0))
+        return until(pressed) is not None
+    finally:
+        drive.input._send(1, key=_Key(0, F9_SCAN, 0x000A, 0, 0))
+
+
+def exercise(window, drive, hands, open_other, pressed, check):
+    """Весь ввод. Фокус проверяется прямо перед каждой отправкой, зажатое отпускается при любом исходе."""
+    from response_check import response, turn
+    command = lambda *keys: SimpleNamespace(hold=set(keys), tap=None, turn=0, smooth=False)
+    lit = lambda: window.grab()[660, 550].min() > 200
+
+    def apply(*keys):
+        if not hands.apply(command(*keys)):
+            raise SystemExit("Тестовое окно потеряло фокус, остановка")
+    try:
+        down, up = [], []
+        for _ in range(10):
+            apply("w")
+            down.append(until(lit))
+            apply()
+            up.append(until(lambda: not lit()))
+        good = None not in down + up
+        check("W нажата и отпущена 10 раз", good, f"до картинки p50 {np.median(down) * 1000:.0f} мс, худшее {max(down) * 1000:.0f}" if good else (down, up))
+        turns = []
+        for i in range(6):
+            turns.append(response(window.grab, lambda: turn(drive, i)))
+            time.sleep(.2)
+        check("поворот мышью 6 раз", None not in turns, turns)
+        apply("w")
+        until(lit)
+        other = open_other()
+        check("чужое окно впереди: бот это видит", other.focused() and not window.focused())
+        check("и отказывается вводить", hands.apply(command("w")) is False and not hands.down)
+        drive.focus()
+        check("F9 видна", f9(drive, pressed))
+    finally:
+        hands.release()
+
+
 def main():
     import ctypes
-    from pathlib import Path
-    from types import SimpleNamespace
 
     import cv2
 
-    from bot.game import GameWindow, Hands, WindowsInput, _Key
+    from bot.game import GameWindow, Hands, WindowsInput
     from drive import Drive
-    from response_check import TURN, response
     names = tuple({Path(sys.executable).name.lower(), "python.exe"})
-    results = {}
+    results, children = {}, []
 
     def check(name, ok, note=""):
         results[name] = bool(ok)
@@ -83,13 +128,20 @@ def main():
 
     def start(title):
         child = subprocess.Popen([sys.executable, __file__, "--target", title], stdout=subprocess.PIPE, text=True)
+        children.append(child)
         child.stdout.readline()
-        return child
-    screen = [ctypes.windll.user32.GetSystemMetrics(i) for i in (0, 1)]
-    print("экран", screen)
-    children = [start(TITLE)]
+        return GameWindow(names, title)
+
+    def open_other():
+        other = start(OTHER)
+        Drive(3.0, other).focus()
+        return other
+
+    def pressed():
+        return ctypes.windll.user32.GetAsyncKeyState(0x78) & 0x8001
+    print("экран", [ctypes.windll.user32.GetSystemMetrics(i) for i in (0, 1)])
     try:
-        window = GameWindow(names, TITLE)
+        window = start(TITLE)
         drive = Drive(3.0, window)
         drive.focus()
         check("окно найдено и впереди", window.focused())
@@ -106,37 +158,8 @@ def main():
             window.grab()
             spent.append((time.perf_counter() - t) * 1000)
         print(f"захват, мс: p50 {np.percentile(spent, 50):.0f}, p95 {np.percentile(spent, 95):.0f}")
-
-        hands = Hands(WindowsInput(window), window.focused, 3.0)
-        command = lambda *keys: SimpleNamespace(hold=set(keys), tap=None, turn=0, smooth=False)
-        lit = lambda: window.grab()[660, 550].min() > 200
-        down, up = [], []
-        for _ in range(10):
-            hands.apply(command("w"))
-            down.append(until(lit))
-            hands.apply(command())
-            up.append(until(lambda: not lit()))
-        good = None not in down + up
-        check("W нажата и отпущена 10 раз", good, f"до картинки p50 {np.median(down) * 1000:.0f} мс, худшее {max(down) * 1000:.0f}" if good else (down, up))
-        turns = []
-        for i in range(6):
-            turns.append(response(window.grab, lambda: drive.mouse(TURN if i % 2 == 0 else -TURN, 0)))
-            time.sleep(.2)
-        check("поворот мышью 6 раз", None not in turns, turns)
-
-        hands.apply(command("w"))
-        until(lit)
-        children.append(start(OTHER))
-        other = GameWindow(names, OTHER)
-        Drive(3.0, other).focus()
-        check("чужое окно впереди: бот это видит", other.focused() and not window.focused())
-        check("и отказывается вводить", hands.apply(command("w")) is False and not hands.down)
-        drive.focus()
-        ctypes.windll.user32.GetAsyncKeyState(0x78)
-        drive.input._send(1, key=_Key(0, 0x43, 0x0008, 0, 0))
-        pressed = until(lambda: ctypes.windll.user32.GetAsyncKeyState(0x78) & 0x8001)
-        drive.input._send(1, key=_Key(0, 0x43, 0x000A, 0, 0))
-        check("F9 видна", pressed is not None)
+        pressed()                    # сбросить старое нажатие
+        exercise(window, drive, Hands(WindowsInput(window), window.focused, 3.0), open_other, pressed, check)
     finally:
         for child in children:
             child.kill()

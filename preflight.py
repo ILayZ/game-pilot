@@ -1,4 +1,5 @@
 """Готова ли машина к прогонам. Запускать перед серией: игра снята с паузы, персонаж стоит на старте маршрута.
+Без --control ничего не нажимает, даже чтобы вывести окно вперёд: переключитесь на игру сами.
 
     python preflight.py --route routes/dj_b3             # только смотрит, ввода нет
     python preflight.py --route routes/dj_b3 --control   # ещё поворачивает камеру и меряет отклик
@@ -37,6 +38,16 @@ def windows():
             found.append((name, title, win32gui.GetClientRect(hwnd)[2:]))
     win32gui.EnumWindows(visit, None)
     return found
+
+
+def wait_focus(window, seconds=15, clock=time.monotonic, sleep=time.sleep):
+    """Ждать, пока человек сам выведет игру вперёд. Ввода нет."""
+    end = clock() + seconds
+    while not window.focused():
+        if clock() >= end:
+            return False
+        sleep(0.1)
+    return True
 
 
 def check_frame(image):
@@ -88,7 +99,12 @@ def main():
             print(f"  {name} | {title} | {size[0]}x{size[1]}")
         sys.exit(f"{exc}\nВпишите программу и заголовок игры в профиль bot/games/{a.game}.py")
     drive = Drive(p.counts_per_degree, window)
-    drive.focus()
+    if a.control:
+        drive.focus()
+    elif not window.focused():
+        print("Переключитесь на окно игры, жду 15 секунд", flush=True)
+        if not wait_focus(window):
+            sys.exit("НЕ ГОТОВО: окно игры не впереди. Ничего не нажато")
     time.sleep(0.5)
     image = window.grab()
     Path("runs").mkdir(exist_ok=True)
@@ -105,14 +121,15 @@ def main():
     print(f"захват и приметы, p95: {spent * 1000:.0f} мс")
     if spent > SLOW:
         problems.append(f"медленно: {spent * 1000:.0f} мс на кадр, нужно до {SLOW * 1000:.0f}")
+    if not window.focused():
+        problems.append("окно игры ушло с переднего плана: кадры могли быть чужими")
     if p.enemies_model and not Path(p.enemies_model).exists():
         problems.append(f"нет сети врагов: {p.enemies_model}")
     if a.control and not problems:           # неизвестно куда не нажимаем
-        from response_check import TURN, response
+        from response_check import response, turn
         found = []
         for i in range(6):
-            drive.check()
-            found.append(response(window.grab, lambda: drive.mouse(TURN if i % 2 == 0 else -TURN, 0)))
+            found.append(response(window.grab, lambda: turn(drive, i)))
             time.sleep(1)
         print("отклик, с:", " ".join("нет" if t is None else f"{t:.2f}" for t in found))
         if None in found:

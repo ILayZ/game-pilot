@@ -89,8 +89,15 @@ class SeriesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             backend = Backend(["route_lost","route_lost","caught","route_lost","route_lost","caught"])
             self.assertEqual(series.run(Path(folder), self.config(), backend, fingerprint=fixture_fingerprint)["reason"], "complete")
-        far = [({}, series.AttemptResult("route_lost", furthest_node=150., paused=True))] * 5
+        far = [({}, series.AttemptResult("route_lost", furthest_node=150., seen_node=150., paused=True))] * 5
         self.assertEqual(series._start_losses(far), 0)
+
+    def test_place_counted_by_steps_is_not_progress(self):
+        rows = [dict(event="start",t=0), dict(event="follow",t=1,place=4.,points=30), dict(event="follow",t=9,place=35.,points=None),
+                dict(event="route_end",t=12,lost=True,place=4.), dict(event="series_end",end_t=12,paused=True)]
+        r = series.classify(rows, 0)
+        self.assertEqual((r.outcome, r.furthest_node, r.seen_node), ("route_lost", 35., 4.))
+        self.assertEqual(series._start_losses([({}, r)] * 3), 3)
 
     def test_f9_marks_current_attempt_disrupted_and_stops(self):
         with tempfile.TemporaryDirectory() as folder:

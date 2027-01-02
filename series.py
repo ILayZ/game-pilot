@@ -93,6 +93,7 @@ class AttemptResult:
     last_place: float | None = None
     last_confirmed_node: int | None = None
     mission_completed: bool | None = None
+    seen_node: float | None = None       # самый дальний узел, где место узнано по картинке, а не по счёту шагов
 
     def __post_init__(self):
         if self.outcome not in VALID | DISRUPTED:
@@ -389,7 +390,7 @@ def _start_losses(records):
     for _, r in reversed(records):
         if r.outcome not in VALID:
             continue
-        if r.outcome not in ("route_lost", "stuck") or (r.furthest_node or 0) >= START_ROOM:
+        if r.outcome not in ("route_lost", "stuck") or (r.seen_node or 0) >= START_ROOM:
             break
         count += 1
     return count
@@ -657,6 +658,7 @@ def classify(rows,rc,forced=None):
     def numbers(rows,name):
         return [r[name] for r in rows if type(r.get(name)) in (int,float) and math.isfinite(r[name])]
     nodes=numbers([r for r in rows if r.get("event") in ("follow","route_end")],"place")
+    seen=numbers([r for r in rows if r.get("event")=="follow" and r.get("points")],"place")
     mission_rows=mission
     confirmed=[r["node"] for r in rows if r.get("event")=="interaction_confirmed"
                and type(r.get("node")) is int and r["node"]>=0]
@@ -668,7 +670,8 @@ def classify(rows,rc,forced=None):
     return AttemptResult(outcome,elapsed,max(nodes) if nodes else None,
                          breakers,paused=True,breaker_ids=ids,
                          last_place=nodes[-1] if nodes else None, mission_completed=True if completed else False if known_incomplete else None,
-                         last_confirmed_node=confirmed[-1] if confirmed else None)
+                         last_confirmed_node=confirmed[-1] if confirmed else None,
+                         seen_node=max(seen) if seen else None)
 
 
 def until(text, now):
