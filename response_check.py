@@ -31,6 +31,12 @@ def response(grab, act, limit=3.0, clock=time.monotonic, sleep=time.sleep):
     return None
 
 
+def turn(drive, i):
+    """Поворот туда или обратно. Фокус проверяется прямо перед отправкой: пока снимали кадр, окно могло смениться."""
+    drive.check()
+    drive.mouse(TURN if i % 2 == 0 else -TURN, 0)
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--game", default="fnaf")
@@ -44,8 +50,7 @@ def main():
     drive.focus()
     found = []
     for i in range(a.times):
-        drive.check()
-        found.append(response(drive.window.grab, lambda: drive.mouse(TURN if i % 2 == 0 else -TURN, 0)))
+        found.append(response(drive.window.grab, lambda: turn(drive, i)))
         time.sleep(1.0)
     print("отклик, с:", " ".join("нет" if t is None else f"{t:.2f}" for t in found))
     if None in found:

@@ -1,0 +1,38 @@
+name: windows-smoke
+
+# Захват и ввод бота в собственном тестовом окне. Без игры, Steam и ключей (#109).
+on:
+  pull_request:
+    paths: [bot/game.py, drive.py, windows_smoke.py, .github/workflows/windows-smoke.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Экран не меньше окна игры
+        shell: powershell
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+        continue-on-error: true
+      - run: python windows_smoke.py
+      - run: python -m unittest tests.test_preflight tests.test_series
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-frame
+          path: runs/smoke.png
+          if-no-files-found: ignore

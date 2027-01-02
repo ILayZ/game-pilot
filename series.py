@@ -20,6 +20,7 @@ from bot.series_provenance import SCHEMA, capture, digest
 ROOT = Path(__file__).resolve().parent
 VALID = {"mission_completed", "interaction_failed", "hide_failed", "unresolved", "caught", "route_lost", "route_done", "time_limit", "stuck"}
 NOT_FOUND = "место на маршруте не найдено"      # play.py: дорогу не нашли ни разу, route_end при этом нет
+START_ROOM = 30        # узлов: дальше бот из стартовой комнаты точно вышел
 DISRUPTED = {"focus_lost", "f9", "reload_failed", "program_failed", "pause_failed", "interrupted"}
 BOOL_FLAGS = {"--alarm-hide", "--smooth", "--no-smooth", "--shelter-cameras", "--audio-alert",
               "--audio-cue", "--guard-avoid", "--record-failures", "--profile-loop"}
@@ -92,6 +93,7 @@ class AttemptResult:
     last_place: float | None = None
     last_confirmed_node: int | None = None
     mission_completed: bool | None = None
+    seen_node: float | None = None       # самый дальний узел, где место узнано по картинке, а не по счёту шагов
 
     def __post_init__(self):
         if self.outcome not in VALID | DISRUPTED:
@@ -382,6 +384,18 @@ def summarize(rows):
     return report
 
 
+def _start_losses(records):
+    """Сколько последних попыток подряд бот потерялся или застрял, не выйдя из стартовой комнаты. Срывы не в счёт."""
+    count = 0
+    for _, r in reversed(records):
+        if r.outcome not in VALID:
+            continue
+        if r.outcome not in ("route_lost", "stuck") or (r.seen_node or 0) >= START_ROOM:
+            break
+        count += 1
+    return count
+
+
 def run(root, config, backend, *, fingerprint=None, between_stop=lambda:False, time_over=lambda:False,
         reset_retries=False):
     """Resume exact slot order and identical inputs; only valid outcomes consume a slot."""
@@ -446,6 +460,7 @@ def run(root, config, backend, *, fingerprint=None, between_stop=lambda:False, t
                 if r.outcome in VALID or r.outcome=="f9":
                     break
                 streak+=1
+        checked=len(records) if reset_retries else 0      # после ручной проверки прежние потери на старте не считаем
         reason="complete" if recovered_pause else "pause_unverified"
         while recovered_pause and slot < len(config.order):
             if backend.stop_requested():
@@ -459,6 +474,9 @@ def run(root, config, backend, *, fingerprint=None, between_stop=lambda:False, t
                 break
             if streak>=3:
                 reason="three_disruptions"
+                break
+            if _start_losses(records[checked:])>=3:          # 02.01.2027 так пропали 58 попыток подряд: дело в машине или сейве, не в боте
+                reason="lost_at_start"
                 break
             try:
                 _check_manifest(stored,_manifest(config,fingerprint()))
@@ -640,6 +658,7 @@ def classify(rows,rc,forced=None):
     def numbers(rows,name):
         return [r[name] for r in rows if type(r.get(name)) in (int,float) and math.isfinite(r[name])]
     nodes=numbers([r for r in rows if r.get("event") in ("follow","route_end")],"place")
+    seen=numbers([r for r in rows if r.get("event")=="follow" and r.get("points")],"place")
     mission_rows=mission
     confirmed=[r["node"] for r in rows if r.get("event")=="interaction_confirmed"
                and type(r.get("node")) is int and r["node"]>=0]
@@ -651,7 +670,8 @@ def classify(rows,rc,forced=None):
     return AttemptResult(outcome,elapsed,max(nodes) if nodes else None,
                          breakers,paused=True,breaker_ids=ids,
                          last_place=nodes[-1] if nodes else None, mission_completed=True if completed else False if known_incomplete else None,
-                         last_confirmed_node=confirmed[-1] if confirmed else None)
+                         last_confirmed_node=confirmed[-1] if confirmed else None,
+                         seen_node=max(seen) if seen else None)
 
 
 def until(text, now):
@@ -686,7 +706,7 @@ def main():
     parser.add_argument("--route",default="routes/west_arcade",help="записанный маршрут")
     parser.add_argument("--folder",type=Path,help="существующая/новая папка внутри runs/")
     parser.add_argument("--until",help="не начинать попытки после ближайших ЧЧ:ММ")
-    parser.add_argument("--reset-retries",action="store_true",help="после ручной проверки разрешить ещё до трёх срывов")
+    parser.add_argument("--reset-retries",action="store_true",help="после ручной проверки разрешить ещё до трёх срывов или потерь на старте")
     args=parser.parse_args(normalize_arms(sys.argv[1:]))
     if args.report:
         try:
