@@ -17,6 +17,9 @@ jobs:
   series:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash              # с pipefail: ошибка до «| tee» роняет шаг
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +41,12 @@ jobs:
           import csv
           time = {"p50_ms", "p95_ms", "wall_s", "fps"}        # зависят от машины
           a, b = (list(csv.DictReader(open(p, encoding="utf-8"))) for p in ("docs/doom_series.csv", "results/doom_series.csv"))
+          for name, rows in (("опубликовано", a), ("получено", b)):
+              pairs = {(r["start"], r["arm"]) for r in rows}
+              if not len(rows) == len(pairs) == 42:
+                  raise SystemExit(f"{name}: строк {len(rows)}, разных попыток {len(pairs)}, нужно 42")
+          if a[0].keys() != b[0].keys():
+              raise SystemExit(f"разные столбцы: {sorted(a[0].keys() ^ b[0].keys())}")
           same = ends = 0
           for x, y in zip(a, b, strict=True):
               other = {k: (x[k], y.get(k)) for k in x if k not in time and x[k] != y.get(k)}
@@ -46,6 +55,8 @@ jobs:
               if other:
                   print(x["start"], x["arm"], other)
           print(f"исход совпал: {ends} из {len(a)}, все поля кроме времени: {same} из {len(a)}")
+          if same != 42:
+              raise SystemExit("серия не повторилась")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
