@@ -32,6 +32,8 @@ def close_face(gray):
     size = gray.size
     for level in 100, 120, 140, 170, 200:    # яркость лица зависит от света вокруг
         white = cv2.threshold(gray, level, 255, cv2.THRESH_BINARY)[1]
+        if cv2.countNonZero(white) < .04 * size:    # большого белого пятна нет, на следующих уровнях тем более
+            break
         contours, tree = cv2.findContours(white, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         for i, outer in enumerate(contours):
             if tree[0][i][3] >= 0 or cv2.contourArea(outer) < .08 * size:
@@ -39,9 +41,10 @@ def close_face(gray):
             eyes, j = [], tree[0][i][2]
             while j >= 0:
                 area = cv2.contourArea(contours[j])
-                if .003 * size < area < .05 * size:
+                if .003 * size < area < .05 * size and len(contours[j]) >= 5:    # меньше точек эллипс не задают
                     (x, y), (a, b), _ = cv2.fitEllipse(contours[j])
-                    if .85 < area / (np.pi * a * b / 4) < 1.15 and min(a, b) > .38 * max(a, b):
+                    if (np.isfinite((x, y, a, b)).all() and min(a, b) > .38 * max(a, b) > 0
+                            and .85 < area / (np.pi * a * b / 4) < 1.15):
                         eyes.append((x, y, area, max(a, b)))
                 j = tree[0][j][0]
             if any(1.2 * p[3] < q[0] - p[0] < 5 * p[3] and .4 < p[2] / q[2] < 2.5 and abs(p[1] - q[1]) < .6 * (q[0] - p[0])

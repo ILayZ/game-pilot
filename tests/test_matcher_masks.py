@@ -75,6 +75,22 @@ class MatcherMasks(unittest.TestCase):
         cv2.rectangle(lamp, (200, 0), (330, 300), 255, -1)            # белая колонна без глаз
         self.assertIsNone(close_face(lamp))
 
+    def test_plain_holes_in_a_bright_wall_are_not_eyes_and_do_not_crash(self):
+        for corners in range(3, 9):
+            wall = np.full(SIZE[::-1], 50, np.uint8)
+            cv2.rectangle(wall, (90, 40), (450, 300), 230, -1)
+            for x in 180, 340:
+                turn = 2 * np.pi * np.arange(corners) / corners
+                cv2.fillPoly(wall, [np.int32(np.stack([x + 40 * np.cos(turn), 140 + 40 * np.sin(turn)], 1))], 25)
+            if corners < 5:                       # от пяти углов дыра почти круглая, её можно принять за глаз
+                self.assertIsNone(close_face(wall), corners)
+            self.fnaf.features(wall)
+
+    def test_degenerate_ellipse_is_skipped(self):
+        for axes in (0.0, 0.0), (float("nan"), 40.0), (0.0, 40.0):
+            with mock.patch("bot.games.fnaf.cv2.fitEllipse", return_value=((200.0, 100.0), axes, 0.0)):
+                self.assertIsNone(close_face(with_face(place(1))))
+
     def test_features_cached_with_other_masks_are_not_reused(self):
         with tempfile.TemporaryDirectory() as folder:
             Route.save(folder, [Node(frozenset({"w"}), 0, None, with_hint(place(1)))])
@@ -90,6 +106,9 @@ class MatcherMasks(unittest.TestCase):
             with mock.patch(f"bot.route.{name}", 99):
                 self.assertNotEqual(Matcher(*args).version, self.fnaf.version)
                 self.assertEqual(Matcher(*args, cover=False).version, Matcher(*args[:3], cover=False).version)
+
+    def test_message_areas_are_part_of_the_version(self):
+        self.assertNotEqual(Matcher(messages=((0, 0, .5, .5),)).version, Matcher().version)
 
     def test_features_saved_before_versions_are_dropped(self):
         with tempfile.TemporaryDirectory() as folder:

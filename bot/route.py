@@ -117,7 +117,7 @@ class Matcher:
         for x0, y0, x1, y1 in messages:
             self.world[int(y0 * SIZE[1]):int(y1 * SIZE[1]), int(x0 * SIZE[0]):int(x1 * SIZE[0])] = 0
 
-        kind = self.mask.tobytes() + repr((MASKS, HINT_MARGIN, hint) if cover else None).encode() + getattr(self.hide, "__qualname__", "").encode()
+        kind = self.mask.tobytes() + self.world.tobytes() + repr((MASKS, HINT_MARGIN, hint) if cover else None).encode() + getattr(self.hide, "__qualname__", "").encode()
         self.version = hashlib.md5(kind).hexdigest()[:8]    # другие маски: приметы из cache.npz не годятся
 
     def features(self, gray):
