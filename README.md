@@ -30,6 +30,8 @@
 
 ## Запуск
 
+В облаке или без ноутбука владельца: [docs/CLOUD.md](docs/CLOUD.md).
+
 Windows, Python 3.11, игра в окне 1152x720 (проверялось через Steam Remote Play), интерфейс FNAF на русском.
 
 ```
