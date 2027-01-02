@@ -78,6 +78,24 @@ class InteractionTest(unittest.TestCase):
         self.assertEqual(presses, [90] * TRIES)                  # после полного круга смотрим туда же
         self.assertIn("1", f.failure)
 
+    def test_button_too_far_to_recognize_is_approached_by_the_nodes_before_it(self):
+        """Живая попытка 02.01.2027 030840: стоял в шаге от рубильника, его кадр не узнал и пятился."""
+        f = follower(prompted=False)
+        nodes = [Node(frozenset({"w"}), 0, "e" if i == 5 else None, features=i) for i in range(12)]
+        f.route.nodes, f.place, f.tap_from, f.gray = nodes, 5.0, 1, QUIET
+        f.route.matcher.compare = lambda _, features: (40, 0.0, 0.6) if features == 4 else None
+        holds = [f._reach(QUIET, i * .05, .05, 5).hold for i in range(60)]
+        self.assertTrue(all(hold == {"w"} for hold in holds))
+        f.route.matcher.prompted = lambda *_: True
+        self.assertEqual(f._reach(QUIET, 3.1, .05, 5).hold, {"e"})
+
+    def test_press_waits_for_the_prompt_when_the_count_reaches_the_button(self):
+        f = follower(prompted=False)
+        f.route.nodes = [Node(frozenset({"w"}), 0, "e" if i == 5 else None) for i in range(12)]
+        f.route.locate, f.place, f.best, f.tap_from = (lambda *_: Fix(3, 50, 0.0, 1.0)), 3.9, 3.9, 1
+        for i in range(10):                      # редкий кадр: за такт счёт перескакивает узел перед кнопкой
+            self.assertNotIn("e", f.step(QUIET, i * .3).hold)
+
     def test_no_turn_when_already_facing_the_button(self):
         f, presses = follower(), []
         for i in range(90):

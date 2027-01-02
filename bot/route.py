@@ -60,6 +60,7 @@ PROMPT = 0.6           # сходство подсказки («Нажать E»
 TAP_NEAR = 8           # узлов до нажатия: с этого места ждём подсказку
 TAP_TURN = 60          # градусов: показанный поворот к кнопке ещё впереди, нажимать рано
 TAP_WAIT = 8.0         # с: столько подбираемся к кнопке, потом жмём вслепую
+REACH_NODES = 12       # узлов перед кнопкой: издалека её кадр не узнать, подходим по ним
 REACH_BACK = 1.2       # с: у кнопки, а её не видно: пятимся
 LOOK, LOOK_STEP = (30, 55, -30, -55, 0), 0.6     # градусы от показанного курса, с на каждый взгляд
 SIDE_AHEAD = 5         # узлов: по кадру на столько вперёд судим, не снесло ли вбок
@@ -727,6 +728,9 @@ class Follower:
                 self.floor = i
         index = int(self.place)
         if tap <= index:
+            if self.route.matcher.prompts(nodes[tap].image) and self.reach_node != tap:      # подсказку ещё не ждали: не жать вслепую
+                self.place = tap - 1.0
+                return self._reach(gray, now, dt, tap) or Command()
             return self._press(tap, now)
         blind = self._blind(index)       # в темноте узнавать нечего: идём по памяти
         if now - self.seen_at > SEARCH_AFTER * (4 if blind else 1):
@@ -915,7 +919,7 @@ class Follower:
         """Подбираемся к кнопке, пока не появится подсказка. None: ещё идём обычным путём."""
         node = self.route.nodes[tap]
         seen = self.route.matcher.prompted(gray, node.image)
-        if self.place < tap - 1 and (not seen or abs(node.heading - self.heading) > TAP_TURN):
+        if self.reach_node != tap and self.place < tap - 1 and (not seen or abs(node.heading - self.heading) > TAP_TURN):
             return None
         if self.reach_node != tap:
             self.reach_at = self.reach_seen = now
@@ -929,6 +933,8 @@ class Follower:
         self.seen_at = self.best_at = now
         found = self.route.matcher.compare(self.route.now, node.features)
         found = found if found and found[0] >= ENOUGH else None
+        if not found:
+            found = self._approach(tap)
         self.reach_seen = now if found else self.reach_seen
         away = now - self.reach_seen
         look = LOOK[int((away - 2 * REACH_BACK) / LOOK_STEP) % len(LOOK)] if away > 2 * REACH_BACK else 0     # отошли, а кнопки нет: осмотреться
@@ -943,6 +949,19 @@ class Follower:
         step = "w" if near < 0.98 else "s" if near > 1.08 else ""
         go = step and abs(error) < SHARP and (near < 0.8 or (now - self.reach_at) % 0.45 < 0.15)     # вблизи шажками
         return Command(frozenset(step if go else ""), None, turn)
+
+    def _approach(self, tap):
+        """Кадр кнопки снят вплотную и с шага не узнаётся. Узнаём узлы перед ней: (точек, градусов до кнопки, ещё идти)."""
+        nodes, best = self.route.nodes, None
+        for i in range(tap - 1, max(-1, tap - 1 - REACH_NODES), -1):
+            if nodes[i].tap or abs(nodes[i].heading - nodes[tap].heading) > TAP_TURN:
+                break
+            c = self.route.matcher.compare(self.route.now, nodes[i].features)
+            if c and c[0] >= ENOUGH:
+                far = abs(np.log(c[2]))          # чем ближе мы к месту узла, тем вернее угол
+                if not best or far < best[0]:
+                    best = far, (c[0], c[1] + nodes[tap].heading - nodes[i].heading, 0.7)
+        return best and best[1]
 
     def _aim(self, gray, now, dt, tap):
         """Нажали, а игра молчит: подсказка видна и сбоку от кнопки. Повернуться к самой кнопке, если надо, осмотревшись по кругу.
